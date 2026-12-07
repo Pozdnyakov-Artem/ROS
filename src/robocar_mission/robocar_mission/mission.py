@@ -48,6 +48,9 @@ class Observation:
     lane_linear: float = 0.0
     lane_angular: float = 0.0
     lane_error: float = None
+    # курс по гироскопу (интеграл угловой скорости, без привязки к миру), None — нет IMU;
+    # на разворотах на месте точнее курса одометрии
+    gyro_yaw: float = None
     # точки лидара в base_link, массив (N, 2) или None
     scan_xy: object = None
     scan_stamp: float = None
