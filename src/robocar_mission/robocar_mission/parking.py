@@ -38,6 +38,12 @@ class ParkingConfig:
     # начало станции: край клеток слева на таком расстоянии и почти параллелен курсу
     edge_distance: tuple = (0.25, 0.6)
     edge_angle: float = 0.26
+    # пол перед краем клеток (полоса gap_depth от края к роботу): на прямой парковки клетки
+    # прилегают к полосе (асфальт), на верхней прямой и спуске перед ними светлый пол острова;
+    # светлый пол — S <= floor_light[0] и V >= floor_light[1]
+    gap_depth: tuple = (0.03, 0.13)
+    floor_light: tuple = (60, 125)
+    gap_light: float = 0.3
     # столько кадров подряд для начала станции и для решения о клетке
     start_frames: int = 3
     decide_frames: int = 3
@@ -86,10 +92,12 @@ class ParkingConfig:
             raise ValueError('параметры парковки должны быть положительными')
         if not 0 < self.edge_near < self.edge_far:
             raise ValueError('edge_near < edge_far')
-        pairs = (self.edge_left, self.edge_distance, self.probe_depth, self.marker_size)
-        if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:3]) or len(pairs[3]) != 2:
+        pairs = (self.edge_left, self.edge_distance, self.probe_depth, self.gap_depth,
+                 self.marker_size, self.floor_light)
+        if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:4]) \
+                or len(pairs[4]) != 2 or len(pairs[5]) != 2:
             raise ValueError('диапазоны задаются парами (меньшее, большее)')
-        if not 0 <= self.blue_no < self.blue_yes <= 1:
+        if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1')
         if self.min_speed > self.drive_speed or self.drive_speed > 0.25:
             raise ValueError('скорость заезда в (min_speed, 0.25]: назад адаптер даёт до 0.25')
@@ -138,6 +146,27 @@ def blue_mask(image, cfg):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     return cv2.inRange(hsv, np.array(cfg.blue_lower, np.uint8),
                        np.array(cfg.blue_upper, np.uint8))
+
+
+def light_mask(image, cfg):
+    """Светлый ненасыщенный пол (остров между полосами)."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    return cv2.inRange(hsv, np.array((0, 0, cfg.floor_light[1]), np.uint8),
+                       np.array((179, cfg.floor_light[0], 255), np.uint8))
+
+
+def gap_light(mask, edge, cfg):
+    """Доля светлого пола в полосе перед ближним краем клеток или None, если она не видна."""
+    u = np.array([math.cos(edge.angle), math.sin(edge.angle)])
+    n = np.array([-math.sin(edge.angle), math.cos(edge.angle)])
+    along = np.arange(cfg.edge_near, cfg.edge_far + 1e-9, cfg.edge_step)
+    depth = edge.distance - np.linspace(cfg.gap_depth[0], cfg.gap_depth[1], 6)
+    aa, dd = np.meshgrid(along, depth)
+    pts = aa[..., None] * u + dd[..., None] * n
+    hit, inside = sample(mask, pts[..., 0], pts[..., 1], cfg)
+    if inside.sum() < 20:
+        return None
+    return float(hit[inside].mean())
 
 
 @dataclass
@@ -292,7 +321,13 @@ class Parking(Station):
     def should_start(self, obs):
         edge = self.look(obs)
         lo, hi = self.cfg.edge_distance
-        if edge is None or not lo <= edge.distance <= hi or abs(edge.angle) > self.cfg.edge_angle:
+        ok = edge is not None and lo <= edge.distance <= hi \
+            and abs(edge.angle) <= self.cfg.edge_angle
+        if ok:
+            # клетки должны прилегать к полосе: светлый пол перед ними — это не та прямая
+            light = gap_light(light_mask(obs.image, self.cfg), edge, self.cfg)
+            ok = light is not None and light <= self.cfg.gap_light
+        if not ok:
             self.start_count = 0
             return False
         self.start_count += 1

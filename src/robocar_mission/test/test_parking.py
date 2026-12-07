@@ -16,6 +16,12 @@ MARKER_Y = 0.85
 LANE_Y = 0.04
 BLUE = (154, 112, 61)
 GREY = (104, 97, 90)
+LIGHT = (144, 140, 137)
+YELLOW = (6, 176, 247)
+# остров внутри полосы: светлый пол между жёлтыми лентами; вдоль клеток до y = 0.478 асфальт
+ISLAND = (-1.766, 0.45, 0.394, 1.364)
+YELLOW_TAPES = [(-1.796, 0.45, 0.364, 0.394), (-1.796, 0.45, 1.364, 1.394),
+                (-1.796, -1.766, 0.364, 1.394)]
 # корпус в base_link: задний и передний край, полуширина по колёсам
 BODY = [(-0.213, -0.108), (-0.213, 0.108), (0.066, 0.108), (0.066, -0.108)]
 
@@ -43,13 +49,20 @@ def to_world(pose, fwd, left):
     return x + c * fwd - s * left, y + s * fwd + c * left
 
 
+def inside_box(wx, wy, box):
+    return (wx > box[0]) & (wx < box[1]) & (wy > box[2]) & (wy < box[3])
+
+
 def render(pose):
-    """Кадр камеры с плоским полом: синие клетки с разделительной линией, остальное серое."""
+    """Кадр камеры с плоским полом: асфальт, светлый остров, жёлтые ленты, синие клетки."""
     wx, wy = to_world(pose, *GROUND)
-    blue = (wx > CELLS[0]) & (wx < CELLS[1]) & (wy > CELLS[2]) & (wy < CELLS[3])
-    blue &= ~((wx > DIVIDER[0]) & (wx < DIVIDER[1]))
     image = np.empty(wx.shape + (3,), np.uint8)
     image[:] = GREY
+    island = inside_box(wx, wy, ISLAND) & ~inside_box(wx, wy, (CELLS[0], CELLS[1], 0.3, CELLS[2]))
+    image[island] = LIGHT
+    for tape in YELLOW_TAPES:
+        image[inside_box(wx, wy, tape)] = YELLOW
+    blue = inside_box(wx, wy, CELLS) & ~((wx > DIVIDER[0]) & (wx < DIVIDER[1]))
     image[blue] = BLUE
     return image
 
@@ -174,8 +187,15 @@ def test_near_edge_of_cells(pose):
     ((-2.12, 1.1, -math.pi / 2), False),   # спуск по левой стороне: клетки сбоку за островом
     ((-2.12, 1.35, -math.pi / 2), False),
     ((-1.95, 0.25, -0.75), False),   # середина поворота
+    ((-1.7, LANE_Y - 0.09, -0.05), True),  # правее середины полосы: край дальше
     ((-0.2, LANE_Y, 0.0), False),    # парковка позади
     ((-1.0, 1.72, math.pi), False),  # верхняя прямая (стройка)
+    # верхняя прямая восточнее клеток: край клеток тоже слева и параллелен курсу,
+    # но перед ним жёлтая лента и светлый пол острова
+    ((0.3, 1.72, math.pi), False),
+    ((-0.2, 1.72, math.pi), False),
+    ((-0.45, 1.66, math.pi), False),
+    ((-0.3, 1.80, math.pi + 0.15), False),
 ])
 def test_start_only_on_parking_straight(pose, expected):
     station = parking.Parking(CFG, log=lambda text: None)
@@ -308,3 +328,15 @@ def test_course_stays_continuous_when_gyro_drops():
     assert station.course(mission.Observation(now=0.0, yaw=1.0, gyro_yaw=1.3)) == 1.3
     # гироскоп пропал: курс одометрии со сдвигом, без скачка
     assert station.course(mission.Observation(now=0.1, yaw=1.1)) == pytest.approx(1.4)
+
+
+@pytest.mark.parametrize('pose, light', [((-1.7, LANE_Y, 0.0), False),
+                                         ((-0.2, 1.72, math.pi), True)])
+def test_floor_before_cells(pose, light):
+    image = render(pose)
+    edge = parking.near_edge(parking.blue_mask(image, CFG), CFG)
+    # без этой проверки верхняя прямая проходила бы по расстоянию и углу края
+    assert CFG.edge_distance[0] <= edge.distance <= CFG.edge_distance[1]
+    assert abs(edge.angle) <= CFG.edge_angle
+    share = parking.gap_light(parking.light_mask(image, CFG), edge, CFG)
+    assert (share > 0.6) if light else (share < 0.1)
