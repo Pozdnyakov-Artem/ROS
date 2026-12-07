@@ -9,6 +9,7 @@ from geometry_msgs.msg import TwistStamped, Vector3Stamped
 from lane_controller.detector import DetectorConfig, debug_panel, detect
 from lane_controller.image_codec import from_bgr, to_bgr
 from lane_controller.pid import PID, PidConfig
+from lane_controller.speed import SpeedConfig, SpeedPlanner
 from rcl_interfaces.msg import SetParametersResult
 import rclpy
 from rclpy.clock import Clock, ClockType
@@ -22,18 +23,22 @@ class LaneController(Node):
     def __init__(self):
         super().__init__('lane_controller')
         self.defaults = dict(asdict(DetectorConfig()), **asdict(PidConfig()),
-                             speed=0.09, image_timeout=0.35, wall_timeout=1.1)
+                             **asdict(SpeedConfig()), image_timeout=0.35, wall_timeout=1.1)
         for name, value in self.defaults.items():
             self.declare_parameter(name, list(value) if isinstance(value, tuple) else value)
         self.settings = {name: self.get_parameter(name).value for name in self.defaults}
-        self.detector, pid_config = self.parse(self.settings)
+        self.detector, pid_config, speed_config = self.parse(self.settings)
         self.pid = PID(pid_config)
+        self.planner = SpeedPlanner(speed_config)
         self.camera = self.create_subscription(
             Image, 'color/image', self.on_image,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
         self.command = self.create_publisher(TwistStamped, 'cmd_vel', 1)
         self.debug = self.create_publisher(Image, '~/debug/image', 1)
         self.telemetry = self.create_publisher(Vector3Stamped, '~/telemetry', 10)
+        # x — направление полосы впереди (рад), y — число дуг в цепочке,
+        # z — 0 пара, -1/+1 одна линия (справа/слева)
+        self.lookahead = self.create_publisher(Vector3Stamped, '~/lookahead', 10)
         self.last_received = None
         self.last_stamp = None
         self.last_clock = None
@@ -50,14 +55,14 @@ class LaneController(Node):
             for key, default in asdict(DetectorConfig()).items()
         })
         pid_config = PidConfig(**{key: values[key] for key in asdict(PidConfig())})
+        speed_config = SpeedConfig(**{key: values[key] for key in asdict(SpeedConfig())})
         detector.validate()
         pid_config.validate()
+        speed_config.validate()
         for key in ('image_timeout', 'wall_timeout'):
             if not math.isfinite(values[key]) or values[key] <= 0:
                 raise ValueError(f'{key} must be finite and positive')
-        if not math.isfinite(values['speed']) or not 0 <= values['speed'] <= 0.25:
-            raise ValueError('speed must be between 0 and 0.25 m/s')
-        return detector, pid_config
+        return detector, pid_config, speed_config
 
     def candidate(self, parameters):
         return self.settings | {p.name: p.value for p in parameters if p.name in self.defaults}
@@ -74,8 +79,9 @@ class LaneController(Node):
         if candidate == self.settings:
             return
         self.settings = candidate
-        self.detector, pid_config = self.parse(candidate)
+        self.detector, pid_config, speed_config = self.parse(candidate)
         self.pid = PID(pid_config)
+        self.planner = SpeedPlanner(speed_config)
         self.stop('parameters changed; waiting for a new frame')
 
     def simulation_time(self):
@@ -87,14 +93,14 @@ class LaneController(Node):
         self.last_clock = now
         return now
 
-    def publish(self, status, error=None, angular=0.0):
+    def publish(self, status, error=None, linear=0.0, angular=0.0, look=None):
+        """Команда и телеметрия; error None — полоса не видна (в телеметрии NaN)."""
         command = TwistStamped()
         command.header.stamp = self.get_clock().now().to_msg()
         command.header.frame_id = 'base_link'
         twist = command.twist
-        if error is not None:
-            twist.linear.x = self.settings['speed']
-            twist.angular.z = angular
+        twist.linear.x = float(linear)
+        twist.angular.z = float(angular)
         self.command.publish(command)
         trace = Vector3Stamped()
         trace.header.stamp = command.header.stamp
@@ -102,12 +108,18 @@ class LaneController(Node):
         trace.vector.y = twist.angular.z
         trace.vector.z = twist.linear.x
         self.telemetry.publish(trace)
+        if look is not None:
+            extra = Vector3Stamped()
+            extra.header.stamp = command.header.stamp
+            extra.vector.x, extra.vector.y, extra.vector.z = (float(v) for v in look)
+            self.lookahead.publish(extra)
         if status != self.last_status:
             self.get_logger().info(status)
             self.last_status = status
 
     def stop(self, reason):
         self.pid.reset()
+        self.planner.reset()
         self.publish(reason)
 
     def on_watchdog(self):
@@ -137,12 +149,21 @@ class LaneController(Node):
             self.stop('invalid image')
             return
         if result.error is None:
-            self.stop('lane lost')
-            label = 'STOP: lane lost'
+            held = self.planner.lost(stamp)
+            if held is None:
+                self.stop('lane lost')
+                label = 'STOP: lane lost'
+            else:
+                # короткий пропуск: едем по последней команде
+                self.publish('lane lost, holding last command', None, *held)
+                label = f'HOLD  v={held[0]:.2f}  w={held[1]:+.3f} rad/s'
         else:
             angular = self.pid.update(result.error, stamp)
-            self.publish('tracking lane', result.error, angular)
-            label = f'e={result.error:+.3f}  w={angular:+.3f} rad/s'
+            linear = self.planner.update(result.error, result.ahead, angular, stamp)
+            code = {'pair': 0.0, 'right': -1.0, 'left': 1.0}[result.mode]
+            self.publish('tracking lane', result.error, linear, angular,
+                         look=(result.ahead, len(result.pairs), code))
+            label = f'e={result.error:+.3f} v={linear:.2f} w={angular:+.3f} {result.mode}'
         if self.debug.get_subscription_count():
             preview = debug_panel(image, result, self.detector, label)
             self.debug.publish(from_bgr(preview, message.header))
