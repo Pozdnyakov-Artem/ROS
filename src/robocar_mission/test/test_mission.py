@@ -130,6 +130,29 @@ def test_final_station_ends_attempt_with_zero():
     assert m.step(obs(5.0, 0.09, 0.0)) == (0.0, 0.0)
 
 
+def test_station_waits_for_min_path_and_gap_in_full_run():
+    a, b = FakeStation('A', 0.0, 1), FakeStation('B', 0.0, 1)
+    m = mission.Mission(CFG, [a, b], min_paths=[5.0, 6.0], gaps=[0.0, 2.0])
+    m.base = mission.CRUISE
+    m.path = 4.9
+    assert m.step(obs(0.0, 0.09, 0.0)) == (0.09, 0.0)
+    m.path = 5.0
+    assert m.step(obs(0.1)) == (0.05, 0.5)
+    m.step(obs(0.2, 0.09, 0.0))  # A закончилась на пути 5.0
+    m.path = 6.5  # min_path B уже пройден, но после A меньше 2 м
+    assert m.step(obs(0.3, 0.09, 0.0)) == (0.09, 0.0)
+    m.path = 7.0
+    assert m.step(obs(0.4)) == (0.05, 0.5)
+    assert m.state == 'B'
+
+
+def test_guards_off_when_debugging_a_station():
+    m = mission.Mission(CFG, [FakeStation('A', 0.0, 1)], state='A', min_paths=[10.0],
+                        gaps=[3.0])
+    m.step(obs(0.0))
+    assert m.state == 'A'
+
+
 def test_start_state_can_be_a_station_for_debugging():
     a, b = FakeStation('A', 0.0, 1), FakeStation('B', 0.0, 1)
     m = mission.Mission(CFG, [a, b], state='B')

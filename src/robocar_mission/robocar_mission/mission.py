@@ -76,9 +76,18 @@ class Station:
 
 class Mission:
 
-    def __init__(self, cfg, stations=(), state=WAIT_GREEN):
+    def __init__(self, cfg, stations=(), state=WAIT_GREEN, min_paths=(), gaps=()):
         self.cfg = cfg
         self.stations = list(stations)
+        # станция может начаться не раньше min_paths[i] м пути от старта и не раньше gaps[i] м
+        # после конца предыдущей: детекторы станций смотрят только в кадр и могут ошибиться
+        # далеко от своего места; в отладочном старте со станции ограничения не действуют
+        self.min_paths = list(min_paths) or [0.0] * len(self.stations)
+        self.gaps = list(gaps) or [0.0] * len(self.stations)
+        if len(self.min_paths) != len(self.stations) or len(self.gaps) != len(self.stations):
+            raise ValueError('min_paths и gaps должны быть по одному на станцию')
+        self.guards = state == WAIT_GREEN
+        self.prev_end = 0.0
         names = [s.name for s in self.stations]
         if state not in BASE_STATES and state not in names:
             raise ValueError(f'неизвестное состояние {state}')
@@ -133,8 +142,13 @@ class Mission:
             return self.cfg.runup_speed, obs.lane_angular
         return self.cruise(obs)
 
+    def allowed(self, i):
+        if not self.guards:
+            return True
+        return self.path >= self.min_paths[i] and self.path - self.prev_end >= self.gaps[i]
+
     def cruise(self, obs):
-        if self.active is None and self.next < len(self.stations) \
+        if self.active is None and self.next < len(self.stations) and self.allowed(self.next) \
                 and self.stations[self.next].should_start(obs):
             self.active = self.stations[self.next]
         if self.active is not None:
@@ -145,6 +159,7 @@ class Mission:
                 self.base = DONE
             self.active = None
             self.next += 1
+            self.prev_end = self.path
             if self.base == DONE:
                 return 0.0, 0.0
         if obs.lane_linear <= 0.0:

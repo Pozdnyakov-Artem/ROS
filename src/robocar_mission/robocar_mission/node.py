@@ -82,6 +82,9 @@ class MissionNode(Node):
             self.declare_parameter('light_' + name, list(getattr(lc, name)))
         self.declare_parameter('start_state', mission.WAIT_GREEN)
         self.declare_parameter('stations', [''])
+        # для каждой станции: не раньше пути от старта и не раньше пути после предыдущей, м
+        self.declare_parameter('station_min_path', [0.0])
+        self.declare_parameter('station_gap', [0.0])
         # лидар на robocar: 0.130 м позади оси колёс, повёрнут на pi
         self.declare_parameter('laser_x', -0.130)
         self.declare_parameter('laser_yaw', math.pi)
@@ -99,7 +102,12 @@ class MissionNode(Node):
                 raise ValueError(f'станция {name} не зарегистрирована: {sorted(STATIONS)}')
             cls = STATIONS[name]
             stations.append(cls(declare_config(self, name.lower(), cls.Config)))
-        self.mission = mission.Mission(self.mission_cfg, stations, get('start_state').value)
+        min_paths = [float(v) for v in get('station_min_path').value][:len(stations)]
+        gaps = [float(v) for v in get('station_gap').value][:len(stations)]
+        min_paths += [0.0] * (len(stations) - len(min_paths))
+        gaps += [0.0] * (len(stations) - len(gaps))
+        self.mission = mission.Mission(self.mission_cfg, stations, get('start_state').value,
+                                       min_paths, gaps)
         self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
 
         self.obs = mission.Observation(now=0.0)

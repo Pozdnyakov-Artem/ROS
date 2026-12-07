@@ -54,7 +54,11 @@ mission:
   ros__parameters:
     start_state: WAIT_GREEN
     # порядок станций после торможения (пусто — только полоса)
-    stations: ['']
+    stations: ['PARKING', 'GATE', 'FINISH']
+    # путь по Gazebo от старта: стройка 8.5, парковочная прямая 12.5, шпилька 14.7, шлагбаум 17.1
+    # (одометрия ~3 % меньше, парковка добавляет ~1.7 м манёвров)
+    station_min_path: [11.3, 14.0, 0.0]
+    station_gap: [0.0, 2.0, 0.0]
     laser_x: -0.130
     laser_yaw: 3.141592653589793
     green_frames: 3
