@@ -37,7 +37,7 @@ class ConstructionConfig:
     # станция включается, когда до первого блока по оси от min_start до start_distance
     start_distance: float = 0.70
     min_start_distance: float = 0.25
-    max_start_offset: float = 0.40
+    max_start_offset: float = 0.30
     max_start_heading: float = 1.0
     # на скольких сканах подряд должна найтись одна и та же расстановка
     confirm_scans: int = 2
@@ -51,16 +51,22 @@ class ConstructionConfig:
     pair_tolerance: float = 0.12
     # подгонка: допуск точки до грани блока, сколько точек и какой разброс считать удачей
     fit_gate: float = 0.05
-    inlier_distance: float = 0.025
+    inlier_distance: float = 0.03
     min_points: int = 12
     min_block_points: int = 4
-    max_rms: float = 0.012
+    max_rms: float = 0.015
     # в полосе шириной 2 * lane_half_width допустимая доля точек мимо блоков
     lane_half_width: float = 0.36
-    max_stray_fraction: float = 0.1
+    max_stray_fraction: float = 0.15
     # выбор между гипотезами: доля точек от лучшей и во сколько раз соперник должен быть хуже
     count_share: float = 0.85
     rival_ratio: float = 1.5
+    # сопровождение: вес точек блока падает с расстоянием вдоль полосы от точки
+    # focus_ahead впереди оси колёс (масштаб focus_length), но не ниже far_weight
+    focus_ahead: float = 0.15
+    focus_length: float = 0.35
+    far_weight: float = 0.05
+    track_rms: float = 0.02
     # доля поправки лидара, принимаемая за один скан
     fit_gain: float = 0.5
 
@@ -71,13 +77,15 @@ class ConstructionConfig:
                     self.max_approach,
                     self.start_distance, self.max_start_offset, self.max_start_heading,
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
-                    self.inlier_distance, self.max_rms, self.lane_half_width)
+                    self.inlier_distance, self.max_rms, self.lane_half_width, self.focus_length,
+                    self.track_rms)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('размеры, скорости и допуски стройки должны быть положительными')
         if not 0 <= self.min_start_distance < self.start_distance:
             raise ValueError('min_start_distance вне [0, start_distance)')
-        if min(self.release_extra, self.exit_hold) < 0 or not 0 < self.fit_gain <= 1:
-            raise ValueError('release_extra и exit_hold >= 0, fit_gain в (0, 1]')
+        if min(self.release_extra, self.exit_hold, self.far_weight) < 0 \
+                or not math.isfinite(self.focus_ahead) or not 0 < self.fit_gain <= 1:
+            raise ValueError('release_extra, exit_hold, far_weight >= 0, fit_gain в (0, 1]')
         if not 0 <= self.max_stray_fraction < 1 or not 0 < self.count_share <= 1:
             raise ValueError('max_stray_fraction вне [0, 1) или count_share вне (0, 1]')
         if not self.rival_ratio >= 1:
@@ -137,20 +145,26 @@ def split_clusters(scan_xy, cfg):
     return result
 
 
-def fit_pose(points, pose, side, cfg, gate=None, iterations=6):
+def fit_pose(points, pose, side, cfg, gate=None, iterations=6, local=False):
     """Уточнить позу робота в системе стройки по точкам лидара на гранях блоков."""
     # Гаусс — Ньютон по (x, y, th): невязка — расстояние точки до ближайшего блока,
-    # точки дальше gate от блоков не участвуют. Возвращает (поза, число точек, разброс).
+    # точки дальше gate от блоков не участвуют. При local точки ближнего блока весят
+    # больше: если блоки стоят не точно по разметке, поза нужна относительно того,
+    # который робот объезжает сейчас. Возвращает (поза, число точек, разброс).
     gate = cfg.fit_gate if gate is None else gate
     pose = np.array(pose, dtype=float)
     count, rms = 0, math.inf
     for _ in range(iterations):
-        r, _ = block_distance(to_frame(points, pose), side, cfg)
+        r, index = block_distance(to_frame(points, pose), side, cfg)
         use = np.abs(r) < gate
         count = int(use.sum())
         if count < 3:
             return tuple(pose), count, math.inf
-        rms = float(np.sqrt(np.mean(r[use] ** 2)))
+        weight = np.ones(count)
+        if local:
+            ahead = cfg.block_spacing * index[use] - (pose[0] + cfg.focus_ahead)
+            weight = cfg.far_weight + np.exp(-(ahead / cfg.focus_length) ** 2)
+        rms = float(np.sqrt(np.sum(weight * r[use] ** 2) / weight.sum()))
         jac = np.empty((count, 3))
         for k in range(3):
             shifted = pose.copy()
@@ -158,8 +172,8 @@ def fit_pose(points, pose, side, cfg, gate=None, iterations=6):
             rk, _ = block_distance(to_frame(points[use], shifted), side, cfg)
             jac[:, k] = (rk - r[use]) / 1e-4
         # небольшое демпфирование: по одной грани поза вдоль неё не определяется
-        normal = jac.T @ jac + 1e-3 * count * np.eye(3)
-        pose = pose - np.linalg.solve(normal, jac.T @ r[use])
+        normal = jac.T @ (weight[:, None] * jac) + 1e-3 * weight.sum() * np.eye(3)
+        pose = pose - np.linalg.solve(normal, jac.T @ (weight * r[use]))
     pose[2] = wrap(pose[2])
     return tuple(pose), count, rms
 
@@ -335,8 +349,8 @@ class Construction(Station):
             return
         odom = self.odom_at(obs.scan_stamp)
         guess = self.from_odom(*odom)
-        pose, count, rms = fit_pose(near, guess, self.side, cfg)
-        if count < cfg.min_block_points or rms > cfg.max_rms:
+        pose, count, rms = fit_pose(near, guess, self.side, cfg, local=True)
+        if count < cfg.min_block_points or rms > cfg.track_rms:
             return
         g = cfg.fit_gain
         self.anchor(odom, (guess[0] + g * (pose[0] - guess[0]),

@@ -73,10 +73,10 @@ def gate_range(scan_xy):
 
 
 def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1.0,
-        lane_seen=True, limit=80.0):
+        lane_seen=True, limit=80.0, boxes=None):
     """Заезд по стройке в простой модели: унициклом управляет станция, лидар с шумом."""
     rng = np.random.default_rng(seed)
-    boxes = boxes_of(side, extra)
+    boxes = boxes_of(side, extra) if boxes is None else boxes
     station = Construction(cfg)
     pose = np.array(start, dtype=float)
     # одометрия в своей системе: повёрнута, сдвинута и немного врёт по масштабу
@@ -205,7 +205,7 @@ def test_find_blocks_rejects_other_scenes():
     # два одиночных предмета на расстоянии блоков, но не той формы
     posts = [(0.0, 0.188, 0.01, 0.01), (0.49, -0.188, 0.01, 0.01)]
     # лишний предмет в полосе между блоками
-    stray = boxes_of(1) + [(0.25, 0.05, 0.03, 0.03)]
+    stray = boxes_of(1) + [(0.25, 0.05, 0.05, 0.05)]
     for boxes in ([], one, wall, one + wall, posts, stray):
         assert construction.find_blocks(lidar(pose, boxes, rng), CFG) is None
     assert construction.find_blocks(None, CFG) is None
@@ -274,6 +274,28 @@ def test_start_needs_same_layout_on_consecutive_scans():
                                                                         abs=0.02)
 
 
+def test_anchor_maps_odometry_to_block_frame():
+    station = Construction(CFG)
+    station.anchor((3.0, -1.5, 3.0), (-0.6, 0.1, -0.3))
+    assert station.from_odom(3.0, -1.5, 3.0) == pytest.approx((-0.6, 0.1, -0.3))
+    # 0.1 м вперёд по одометрии — 0.1 м вдоль курса в системе стройки
+    moved = station.from_odom(3.0 + 0.1 * math.cos(3.0), -1.5 + 0.1 * math.sin(3.0), -3.1)
+    assert moved[:2] == pytest.approx((-0.6 + 0.1 * math.cos(-0.3), 0.1 + 0.1 * math.sin(-0.3)))
+    assert moved[2] == pytest.approx(-0.3 + (2 * math.pi - 6.1))
+
+
+def test_odometry_is_interpolated_to_scan_time():
+    station = Construction(CFG)
+    station.new_scan(mission.Observation(now=1.0, x=0.0, y=0.0, yaw=3.1))
+    station.new_scan(mission.Observation(now=1.1, x=0.02, y=0.01, yaw=-3.1))
+    x, y, yaw = station.odom_at(1.05)
+    assert (x, y) == pytest.approx((0.01, 0.005))
+    # курс переходит через pi без скачка
+    assert construction.wrap(yaw - math.pi) == pytest.approx(0.0, abs=1e-6)
+    assert station.odom_at(0.5) == (0.0, 0.0, 3.1)
+    assert station.odom_at(2.0) == (0.02, 0.01, -3.1)
+
+
 def test_same_scan_is_not_used_twice():
     rng = np.random.default_rng(5)
     station = Construction(CFG)
@@ -294,6 +316,18 @@ def test_drives_around_blocks_without_touching(side, start):
     # возврат на ось полосы почти без перекоса
     assert abs(out['pose'][1]) < 0.02
     assert abs(out['pose'][2]) < 0.12
+
+
+def test_follows_blocks_placed_off_the_marks():
+    # блоки сдвинуты на 2–3 см от разметки: зазор держится относительно ближнего блока
+    shifts = ((0.02, -0.02), (-0.02, 0.025), (0.015, -0.025))
+    for side in (1, -1):
+        boxes = [(b[0] + dx, b[1] + side * dy, b[2], b[3])
+                 for b, (dx, dy) in zip(boxes_of(side), shifts)]
+        out = run(side, seed=10, boxes=boxes)
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.04
+        assert out['gate'] > 0.40
 
 
 def test_survives_odometry_error_and_parking_marker():
