@@ -18,11 +18,10 @@ def euler(q):
 
 
 class GroundTruth:
-    """Подписка на /world/<world>/dynamic_pose/info (около 60 Гц по часам симуляции).
+    """Подписка на /world/<world>/dynamic_pose/info (около 60 Гц по часам симуляции)."""
 
-    Поза модели — это base_footprint: середина ведущей оси на полу.
-    callback(t, x, y, z, roll, pitch, yaw) вызывается из потока gz-transport.
-    """
+    # Поза модели — это base_footprint: середина ведущей оси на полу.
+    # callback(t, x, y, z, roll, pitch, yaw) вызывается из потока gz-transport.
 
     def __init__(self, callback=None, world='autorace_2026', model='robocar'):
         self.model = model

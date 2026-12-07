@@ -1,9 +1,4 @@
-"""Запись мировой траектории робота и отчёт о выездах за ленту.
-
-Вживую:   python3 lane_monitor.py --out /ws/trials/run1 --duration 120
-Из файла: python3 lane_monitor.py --csv /ws/trials/run1/traj.csv
-Код возврата 1, если был выезд за ленту.
-"""
+"""Запись мировой траектории робота и отчёт о выездах за ленту."""
 
 import argparse
 import csv
@@ -21,6 +16,11 @@ import lanecheck  # noqa: E402, I100
 import track as track_module  # noqa: E402
 
 FIELDS = ('t', 'x', 'y', 'z', 'roll', 'pitch', 'yaw')
+USAGE = """
+Вживую:   python3 lane_monitor.py --out /ws/trials/run1 --duration 120
+Из файла: python3 lane_monitor.py --csv /ws/trials/run1/traj.csv
+Код возврата 1, если был выезд за ленту.
+"""
 
 
 def record(args, track):
@@ -84,7 +84,7 @@ def draw(track, data, result, path, scale=0.25):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
+    parser = argparse.ArgumentParser(description=__doc__, epilog=USAGE,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--out', help='каталог для traj.csv, report.txt, report.json, map.png')
     parser.add_argument('--csv', help='разобрать готовую траекторию вместо записи')

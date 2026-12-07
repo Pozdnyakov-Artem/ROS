@@ -134,11 +134,9 @@ def follow(arcs, angles, cfg, side):
 
 
 def side_lines(mask, top, bottom, right):
-    """Маска пятен, доходящих до левого (right=False) или правого края кадра.
-
-    Лента границы рядом с роботом уходит за боковой край кадра; стрелки и штрихи
-    внутри полосы до него не достают.
-    """
+    """Маска пятен, доходящих до левого (right=False) или правого края кадра."""
+    # Лента границы рядом с роботом уходит за боковой край кадра; стрелки и штрихи
+    # внутри полосы до него не достают.
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask[top:bottom], connectivity=8)
     x0 = stats[:, cv2.CC_STAT_LEFT]
     keep = x0 + stats[:, cv2.CC_STAT_WIDTH] == mask.shape[1] if right else x0 == 0

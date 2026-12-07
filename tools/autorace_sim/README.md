@@ -54,6 +54,18 @@ python3 -m pytest tools/autorace_sim
 `turn_2`, `zigzag`, `construction`, `turn_3`, `left_straight`, `turn_4`, `parking_straight`,
 `hairpin_1`, `gate_straight`, `hairpin_2`.
 
+## Возмущённые старты
+
+`perturb.py` проверяет, как регулятор полосы возвращается в полосу после сдвига и разворота
+(так робот может оказаться после станции). В 18 точках круга робот ставится на половину
+штатного запаса ближе к краю и на 0.35 рад «наружу», в обе стороны по очереди, и едет 6 с.
+Нужны: чистый круг, записанный `lane_monitor.py` от линии старта (`traj.csv`), запущенный
+стек с `start_state: CRUISE`, убранные блоки стройки и открытый шлагбаум.
+
+```bash
+python3 tools/autorace_sim/perturb.py /ws/trials/lap1/traj.csv --out /ws/trials/perturb.csv
+```
+
 ## В своём скрипте
 
 ```python
