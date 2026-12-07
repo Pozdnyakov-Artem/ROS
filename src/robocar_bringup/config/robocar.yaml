@@ -208,3 +208,40 @@ safety_gate:
     front_x: 0.066
     corridor_half_width: 0.14
     rate: 20.0
+
+# прослойка между защитой и robocar_runtime r6 (platform:=fake|robot)
+robocar_platform:
+  ros__parameters:
+    # после остановки защитой (камера, скан, препятствие, таймаут команды) ждать оператора
+    resume_after_protection: false
+    # после потери полосы ехать дальше, когда регулятор снова даёт команду: защита при
+    # этом не срабатывала, а без возобновления любая потеря полосы дольше lost_hold
+    # заканчивает попытку
+    resume_after_lane_loss: true
+    # runtime не принимает метку старше 0.3 с
+    max_command_age: 0.3
+    status_timeout: 1.5
+    # ждать Hold после остановки, потом просить Hold самой прослойке
+    hold_timeout: 1.0
+    # Hold и Guided должны продержаться в /ap/status, чтобы их увидел и runtime
+    hold_dwell: 0.2
+    guided_dwell: 0.1
+    guided_timeout: 1.0
+    service_timeout: 1.0
+    retry_delay: 0.3
+    max_attempts: 3
+    motion_timeout: 0.5
+
+# имитация runtime r6 и Rover для симулятора (platform:=fake); пределы и разгон как в r6,
+# runtime_limits:=sim ставит пределы адаптера (0.40, 1.25) и разгон привода (0.5, 2.5) симулятора
+fake_runtime:
+  ros__parameters:
+    max_linear: 0.1
+    max_angular: 0.3
+    accel_linear: 0.25
+    accel_angular: 0.75
+    command_timeout: 0.3
+    # Rover при запуске: оператор уже сделал Safety, Arm и Hold
+    initial_mode: 4
+    initial_armed: true
+    safety_released: true

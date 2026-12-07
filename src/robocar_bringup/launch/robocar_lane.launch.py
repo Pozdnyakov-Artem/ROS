@@ -4,22 +4,70 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
+# пределы адаптера и разгон привода симулятора вместо пределов runtime r6
+# (0.1 м/с, 0.3 рад/с, 0.25 м/с^2, 0.75 рад/с^2)
+SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
+
+
+def stack(context):
+    config = LaunchConfiguration('config')
+    platform = LaunchConfiguration('platform').perform(context)
+    use_sim_time = LaunchConfiguration('use_sim_time').perform(context)
+    if use_sim_time == 'auto':
+        # runtime на роботе работает по системным часам
+        use_sim_time = 'false' if platform == 'robot' else 'true'
+    params = [config, {'use_sim_time': use_sim_time == 'true'}]
+    # sim: защита пишет прямо в /cmd_vel; fake и robot: в прослойку runtime
+    safety_out = [] if platform == 'sim' else [('cmd_vel', 'cmd_vel_safe')]
+    nodes = [
+        Node(package='lane_controller', executable='lane_controller', output='screen',
+             parameters=params,
+             remappings=[('color/image', '/camera/image_raw'), ('cmd_vel', 'lane/cmd_vel')]),
+        Node(package='robocar_mission', executable='mission', output='screen',
+             parameters=params),
+        Node(package='robocar_safety', executable='safety_gate', output='screen',
+             parameters=params, remappings=safety_out),
+    ]
+    if platform == 'robot':
+        nodes.append(Node(package='robocar_platform', executable='platform', output='screen',
+                          parameters=params))
+    elif platform == 'fake':
+        # /cmd_vel слушает адаптер симулятора, поэтому команды идут в имитацию runtime
+        # по отдельному топику, а она пишет в /sim/cmd_vel
+        to_fake = [('cmd_vel', 'fake/cmd_vel')]
+        if LaunchConfiguration('runtime_limits').perform(context) == 'sim':
+            fake_params = params + [SIM_LIMITS]
+        else:
+            fake_params = params
+        nodes += [
+            Node(package='robocar_platform', executable='platform', output='screen',
+                 parameters=params, remappings=to_fake),
+            Node(package='robocar_platform', executable='fake_runtime', output='screen',
+                 parameters=fake_params, remappings=to_fake),
+        ]
+    return nodes
+
 
 def generate_launch_description():
     config = os.path.join(get_package_share_directory('robocar_bringup'), 'config',
                           'robocar.yaml')
-    use_sim_time = LaunchConfiguration('use_sim_time')
     actions = [
         DeclareLaunchArgument('config', default_value=config),
-        DeclareLaunchArgument('use_sim_time', default_value='true'),
+        DeclareLaunchArgument('use_sim_time', default_value='auto',
+                              choices=['auto', 'true', 'false']),
         DeclareLaunchArgument('sim', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='false'),
+        # sim — напрямую в адаптер симулятора, fake — через прослойку и имитацию runtime r6,
+        # robot — через прослойку в настоящий robocar_runtime
+        DeclareLaunchArgument('platform', default_value='sim', choices=['sim', 'fake', 'robot']),
+        # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора
+        DeclareLaunchArgument('runtime_limits', default_value='r6', choices=['r6', 'sim']),
     ]
     try:
         sim_launch = os.path.join(get_package_share_directory('robot_bringup'), 'launch',
@@ -30,13 +78,5 @@ def generate_launch_description():
             condition=IfCondition(LaunchConfiguration('sim'))))
     except LookupError:
         pass  # на роботе симулятора нет
-    actions += [
-        Node(package='lane_controller', executable='lane_controller', output='screen',
-             parameters=[LaunchConfiguration('config'), {'use_sim_time': use_sim_time}],
-             remappings=[('color/image', '/camera/image_raw'), ('cmd_vel', 'lane/cmd_vel')]),
-        Node(package='robocar_mission', executable='mission', output='screen',
-             parameters=[LaunchConfiguration('config'), {'use_sim_time': use_sim_time}]),
-        Node(package='robocar_safety', executable='safety_gate', output='screen',
-             parameters=[LaunchConfiguration('config'), {'use_sim_time': use_sim_time}]),
-    ]
+    actions.append(OpaqueFunction(function=stack))
     return LaunchDescription(actions)
