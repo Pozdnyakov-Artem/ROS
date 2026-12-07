@@ -1,7 +1,19 @@
 # Параметры под robocar и трассу AutoRace 2026 (my_robot, ветка competition)
 lane_controller:
   ros__parameters:
-    speed: 0.09
+    # крейсерская скорость на прямой; в повороте и при большой ошибке — turn_speed
+    speed: 0.22
+    turn_speed: 0.15
+    # |ошибка| и направление полосы впереди (рад), с которых начинается и заканчивается
+    # замедление от speed до turn_speed
+    slow_error_start: 0.06
+    slow_error_full: 0.22
+    slow_ahead_start: 0.15
+    slow_ahead_full: 0.45
+    # разгон не быстрее accel (м/с^2), замедление сразу
+    accel: 0.4
+    # если полоса пропала, ехать по последней команде не дольше lost_hold секунд
+    lost_hold: 0.25
     kp: 2.1
     ki: 0.0
     kd: 0.0
@@ -13,7 +25,8 @@ lane_controller:
     roi_bottom: 0.94
     target_x: 0.5
     yellow_left: true
-    yellow_lower: [15, 90, 100]
+    # S и V подняты: коричневая зона торможения (S ~ 92, V ~ 130) не должна попадать в маску
+    yellow_lower: [15, 110, 140]
     yellow_upper: [42, 255, 255]
     white_lower: [0, 0, 228]
     white_upper: [179, 62, 255]
@@ -24,11 +37,14 @@ lane_controller:
     near_radius: 0.24
     far_radius: 0.85
     target_radius: 0.46
-    # полоса 65 см на круге, 50 см на зигзаге, 40 см у шлагбаума
+    # полоса 65 см на круге, 50 см на зигзаге, 40 см у шлагбаума; верхняя граница с запасом:
+    # на неровности камера наклоняется вниз, и полоса на дугах кажется шире
     min_width_m: 0.30
     lane_width_m: 0.60
-    max_width_m: 0.80
+    max_width_m: 0.95
     single_line: true
+    # пара видна только дальше цели — вести по ближней ленте (не срезать через границу)
+    prefer_near: true
     scan_count: 28
     min_pairs: 4
     image_timeout: 0.35

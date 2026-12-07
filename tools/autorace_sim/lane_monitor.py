@@ -43,6 +43,7 @@ def record(args, track):
         raise SystemExit('нет позы: симулятор не запущен или другой GZ_PARTITION/GZ_IP')
     start = rows[0][0]
     checked = 0
+    print(f'[{start:8.2f}] запись начата', flush=True)
     while not state['stop']:
         time.sleep(0.2)
         count = len(rows)

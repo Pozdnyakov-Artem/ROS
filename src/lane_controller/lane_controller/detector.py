@@ -29,6 +29,8 @@ class DetectorConfig:
     single_line: bool = False
     scan_count: int = 28
     min_pairs: int = 4
+    # если пара границ видна только дальше цели, вести по ленте, которая ближе к роботу
+    prefer_near: bool = False
 
     def validate(self):
         if not (0 <= self.roi_top < self.roi_bottom <= 1
@@ -61,6 +63,10 @@ class Detection:
     yellow: np.ndarray
     white: np.ndarray
     roi: tuple
+    # направление на центр полосы в конце просмотра, рад (влево +); None — полосы нет
+    ahead: float | None = None
+    # 'pair' — обе границы, 'right'/'left' — ведём по одной линии
+    mode: str | None = None
 
 
 def projection(width, height, radius, angle, cfg):
@@ -109,7 +115,7 @@ def follow(arcs, angles, cfg, side):
     """Самая длинная непрерывная цепочка центров по дугам от ближней к дальней."""
     groups = []
     trace = []
-    for radius, x, y, ls, rs in arcs:
+    for radius, x, y, ls, rs, _ in arcs:
         connected = trace and radius - trace[-1][0] <= 0.08
         anchor = trace[-1][1] if connected else 0.0
         choices = []
@@ -125,6 +131,31 @@ def follow(arcs, angles, cfg, side):
             groups.append(trace)
         trace.append((radius, center, (int(x[l]), int(y[l]), int(x[r]), int(y[r]))))
     return max(groups, key=len, default=[])
+
+
+def side_lines(mask, top, bottom, right):
+    """Маска пятен, доходящих до левого (right=False) или правого края кадра.
+
+    Лента границы рядом с роботом уходит за боковой край кадра; стрелки и штрихи
+    внутри полосы до него не достают.
+    """
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask[top:bottom], connectivity=8)
+    x0 = stats[:, cv2.CC_STAT_LEFT]
+    keep = x0 + stats[:, cv2.CC_STAT_WIDTH] == mask.shape[1] if right else x0 == 0
+    keep[0] = False
+    lines = np.zeros_like(mask)
+    lines[top:bottom] = keep[labels] * 255
+    return lines
+
+
+def near_line(arcs, angles, cfg, left, right, top, bottom, limit):
+    """Цепочка по одной ленте на дугах ближе limit: (trace, mode) или None."""
+    left, right = side_lines(left, top, bottom, False), side_lines(right, top, bottom, True)
+    near = [(radius, x, y, spans(left, x, y, visible, angles), spans(right, x, y, visible, angles),
+             visible) for radius, x, y, _, _, visible in arcs if radius < limit]
+    trace, mode = max((follow(near, angles, cfg, 'right'), 'right'),
+                      (follow(near, angles, cfg, 'left'), 'left'), key=lambda t: len(t[0]))
+    return (trace, mode) if len(trace) >= cfg.min_pairs else None
 
 
 def detect(image, cfg):
@@ -146,12 +177,17 @@ def detect(image, cfg):
         x, y = np.rint(px).astype(int), np.rint(py).astype(int)
         visible = (0 <= x) & (x < width) & (top <= y) & (y < bottom)
         arcs.append((radius, x, y, spans(left, x, y, visible, angles),
-                     spans(right, x, y, visible, angles)))
-    trace = follow(arcs, angles, cfg, None)
+                     spans(right, x, y, visible, angles), visible))
+    trace, mode = follow(arcs, angles, cfg, None), 'pair'
     if len(trace) < cfg.min_pairs and cfg.single_line:
         # сначала правая граница (внешняя на левых поворотах), затем левая
-        trace = max(follow(arcs, angles, cfg, 'right'), follow(arcs, angles, cfg, 'left'),
-                    key=len)
+        trace, mode = max((follow(arcs, angles, cfg, 'right'), 'right'),
+                          (follow(arcs, angles, cfg, 'left'), 'left'), key=lambda t: len(t[0]))
+    elif cfg.prefer_near and cfg.single_line and trace[0][0] > cfg.target_radius:
+        # пара видна только вдалеке: до неё ещё надо доехать вдоль ближней ленты
+        near = near_line(arcs, angles, cfg, left, right, top, bottom, trace[0][0])
+        if near is not None:
+            trace, mode = near
     pairs = [entry[2] for entry in trace]
     if len(pairs) < cfg.min_pairs:
         return Detection(None, None, pairs, yellow, white, (top, bottom))
@@ -167,7 +203,7 @@ def detect(image, cfg):
     x, y = projection(width, height, requested, angle, cfg)
     target = cfg.target_x * (width - 1)
     return Detection(float((target - x) / (width / 2)), (float(x), int(y)), pairs,
-                     yellow, white, (top, bottom))
+                     yellow, white, (top, bottom), ahead=-float(centers[-1]), mode=mode)
 
 
 def debug_panel(image, result, config, status):
