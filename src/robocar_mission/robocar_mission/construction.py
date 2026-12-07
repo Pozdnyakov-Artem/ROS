@@ -7,6 +7,10 @@ import math
 import numpy as np
 from robocar_mission.mission import Station
 
+# пределы робота с запасом: скачок одометрии больше них — не движение, а сброс
+MAX_SPEED = 0.8
+MAX_TURN = 2.5
+
 # Система координат стройки: начало на оси полосы напротив первого блока,
 # x по ходу движения, y влево. Блоки стоят в x = 0, шаг, 2 шага попеременно
 # слева и справа от оси; side = +1, если первый блок слева.
@@ -31,8 +35,8 @@ class ConstructionConfig:
     exit_length: float = 0.28
     exit_settle: float = 0.02
     speed: float = 0.10
-    # упреждение поворота вдоль пути, м (скорость на запаздывание привода около 0.2 с)
-    turn_lead: float = 0.02
+    # запаздывание привода по повороту, с: кривизна пути берётся с таким упреждением
+    turn_lag: float = 0.2
     max_angular: float = 1.0
     heading_gain: float = 3.0
     # на каком расстоянии вдоль пути гасится боковая ошибка и предел угла выхода на путь
@@ -73,6 +77,8 @@ class ConstructionConfig:
     track_rms: float = 0.02
     # доля поправки лидара, принимаемая за один скан
     fit_gain: float = 0.5
+    # сколько можно проехать без поправки по лидару, прежде чем вернуть управление
+    max_blind_path: float = 0.35
 
     def validate(self):
         positive = (self.block_spacing, self.block_offset, self.block_length, self.block_width,
@@ -82,14 +88,15 @@ class ConstructionConfig:
                     self.start_distance, self.max_start_offset, self.max_start_heading,
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
                     self.inlier_distance, self.max_rms, self.lane_half_width, self.focus_length,
-                    self.track_rms)
+                    self.track_rms, self.max_blind_path)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('размеры, скорости и допуски стройки должны быть положительными')
         if not 0 <= self.min_start_distance < self.start_distance:
             raise ValueError('min_start_distance вне [0, start_distance)')
-        if min(self.release_extra, self.exit_hold, self.exit_settle, self.far_weight) < 0 \
+        if min(self.release_extra, self.exit_hold, self.exit_settle, self.far_weight,
+               self.turn_lag) < 0 \
                 or not math.isfinite(self.focus_ahead) or not 0 < self.fit_gain <= 1:
-            raise ValueError('release_extra, exit_hold, exit_settle, far_weight >= 0, '
+            raise ValueError('release_extra, exit_hold, exit_settle, far_weight, turn_lag >= 0, '
                              'fit_gain в (0, 1]')
         if not 0 <= self.max_stray_fraction < 1 or not 0 < self.count_share <= 1:
             raise ValueError('max_stray_fraction вне [0, 1) или count_share вне (0, 1]')
@@ -281,7 +288,8 @@ def steer(pose, side, cfg):
     # при большой ошибке курса сначала доворот, потом ход
     linear = cfg.speed * max(0.3, math.cos(error))
     # поворот по траектории задаётся с упреждением на запаздывание привода
-    ahead = path(x + cfg.turn_lead * math.cos(th_ref), side, cfg)[2]
+    lead = cfg.speed * cfg.turn_lag * math.cos(th_ref)
+    ahead = path(x + lead, side, cfg)[2]
     angular = linear * ahead + cfg.heading_gain * error
     return linear, max(-cfg.max_angular, min(cfg.max_angular, angular))
 
@@ -302,6 +310,8 @@ class Construction(Station):
         self.shift = (0.0, 0.0)
         self.history = deque(maxlen=40)
         self.last_scan = None
+        # путь, пройденный без поправки по лидару
+        self.blind = 0.0
 
     def odom_at(self, stamp):
         """Одометрия (x, y, yaw) на момент stamp по истории шагов."""
@@ -328,6 +338,20 @@ class Construction(Station):
                       pose[1] - (s * odom[0] + c * odom[1]))
 
     def new_scan(self, obs):
+        """Запомнить одометрию шага; True, если пришёл новый скан."""
+        if self.history:
+            last = self.history[-1]
+            dt = max(obs.now - last[0], 0.0)
+            moved = math.hypot(obs.x - last[1], obs.y - last[2])
+            turned = abs(wrap(obs.yaw - last[3]))
+            if moved > 0.05 + MAX_SPEED * dt or turned > 0.2 + MAX_TURN * dt:
+                # одометрия прыгнула (пришло первое сообщение или её сбросили):
+                # привязка переносится так, чтобы поза в системе стройки не изменилась
+                pose = self.from_odom(*last[1:])
+                self.history.clear()
+                self.anchor((obs.x, obs.y, obs.yaw), pose)
+            else:
+                self.blind += moved
         self.history.append((obs.now, obs.x, obs.y, obs.yaw))
         if obs.scan_xy is None or obs.scan_stamp is None or obs.scan_stamp == self.last_scan:
             return False
@@ -351,6 +375,7 @@ class Construction(Station):
                 or abs(pose[1]) > cfg.max_start_offset or abs(pose[2]) > cfg.max_start_heading:
             return False
         self.anchor(self.odom_at(obs.scan_stamp), pose)
+        self.blind = 0.0
         return True
 
     def correct(self, obs):
@@ -364,6 +389,7 @@ class Construction(Station):
         pose, count, rms = fit_pose(near, guess, self.side, cfg, local=True)
         if count < cfg.min_block_points or rms > cfg.track_rms:
             return
+        self.blind = 0.0
         g = cfg.fit_gain
         self.anchor(odom, (guess[0] + g * (pose[0] - guess[0]),
                            guess[1] + g * (pose[1] - guess[1]),
@@ -374,6 +400,9 @@ class Construction(Station):
             self.correct(obs)
         pose = self.from_odom(obs.x, obs.y, obs.yaw)
         cfg = self.cfg
+        # блоки давно не находятся там, где должны быть: поза потеряна, вслепую не ехать
+        if self.blind > cfg.max_blind_path:
+            return None
         done = cfg.phase + 2 * cfg.block_spacing + cfg.exit_hold + cfg.exit_length \
             + cfg.exit_settle
         # после выхода управление возвращается регулятору, когда он видит полосу

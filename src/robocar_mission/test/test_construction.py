@@ -89,7 +89,8 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
     release = None
     scan, scan_stamp, t, dt = None, None, 0.0, 0.01
     out = {'clearance': [math.inf] * 3, 'gate': math.inf, 'wheel': 0.0, 'active': False,
-           'started_at': None, 'done': False, 'time': None, 'side': 0, 'released': None}
+           'started_at': None, 'done': False, 'time': None, 'side': 0, 'released': None,
+           'blind': 0.0}
     for tick in range(int(limit / dt)):
         t = tick * dt
         if tick % 10 == 0:
@@ -104,6 +105,7 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
                 out['active'], out['started_at'], out['side'] = True, tuple(pose), station.side
             if out['active']:
                 command = station.step(obs) if release is None else None
+                out['blind'] = max(out['blind'], station.blind)
                 if command is None and release is None:
                     out['done'], out['time'], release = True, t, t
                     out['released'] = (*pose, w)
@@ -135,7 +137,8 @@ def test_bad_config_rejected():
     for kwargs in ({'speed': 0.0}, {'amplitude': 0.005}, {'fit_gain': 1.5},
                    {'min_start_distance': 0.9}, {'exit_hold': -0.1}, {'min_points': 0},
                    {'lookahead': math.nan}, {'max_stray_fraction': 1.0},
-                   {'confirm_scans': 0}, {'rival_ratio': 0.5}, {'count_share': 0.0}):
+                   {'confirm_scans': 0}, {'rival_ratio': 0.5}, {'count_share': 0.0},
+                   {'turn_lag': -0.1}, {'exit_settle': -0.01}, {'max_blind_path': 0.0}):
         with pytest.raises(ValueError):
             ConstructionConfig(**kwargs).validate()
     CFG.validate()
@@ -315,6 +318,44 @@ def test_odometry_is_interpolated_to_scan_time():
     assert station.odom_at(2.0) == (0.02, 0.01, -3.1)
 
 
+def test_odometry_jump_keeps_pose_in_block_frame():
+    rng = np.random.default_rng(12)
+    station = Construction(CFG)
+    # первые шаги узла: одометрия ещё не пришла (нули), станция уже включилась
+    for k, x in enumerate((-0.62, -0.61, -0.60)):
+        obs = observation((x, 0.0, 0.0), 1, rng, 1.0 + 0.1 * k)
+        obs.x, obs.y, obs.yaw = 0.0, 0.0, 0.0
+        started = station.should_start(obs)
+    assert started
+    # пришло первое сообщение одометрии: её значения далеко от нулей
+    obs = observation((-0.595, 0.0, 0.0), 1, rng, 1.3)
+    obs.x, obs.y, obs.yaw = -6.76, -2.77, 2.25
+    command = station.step(obs)
+    pose = station.from_odom(obs.x, obs.y, obs.yaw)
+    assert pose == pytest.approx((-0.595, 0.0, 0.0), abs=0.02)
+    # робот по-прежнему на оси полосы и едет прямо, а не разворачивается
+    assert command[0] == pytest.approx(CFG.speed, abs=0.005)
+    assert abs(command[1]) < 0.3
+
+
+def test_returns_control_when_blocks_are_not_where_expected():
+    rng = np.random.default_rng(13)
+    station = Construction(CFG)
+    for k, x in enumerate((-0.61, -0.60)):
+        started = station.should_start(observation((x, 0.0, 0.0), 1, rng, 1.0 + 0.1 * k))
+    assert started
+    # дальше лидар блоков не видит: станция едет по одометрии, но недолго
+    travelled = None
+    for k in range(1, 80):
+        x = -0.60 + 0.01 * k
+        obs = mission.Observation(now=1.1 + 0.1 * k, x=x, y=0.0, yaw=0.0, lane_linear=0.09,
+                                  scan_xy=np.empty((0, 2)), scan_stamp=1.1 + 0.1 * k)
+        if station.step(obs) is None:
+            travelled = 0.01 * k
+            break
+    assert travelled == pytest.approx(CFG.max_blind_path, abs=0.03)
+
+
 def test_same_scan_is_not_used_twice():
     rng = np.random.default_rng(5)
     station = Construction(CFG)
@@ -332,6 +373,8 @@ def test_drives_around_blocks_without_touching(side, start):
     assert min(out['clearance']) > 0.05
     assert out['gate'] > 0.40
     assert out['wheel'] < 0.30
+    # поправки по лидару шли всё время
+    assert out['blind'] < 0.1
     # управление отдано на оси полосы, без перекоса и почти без вращения
     x, y, th, rate = out['released']
     assert abs(y) < 0.015 and abs(th) < 0.06 and abs(rate) < 0.15
