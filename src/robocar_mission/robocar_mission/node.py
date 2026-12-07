@@ -14,7 +14,7 @@ from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from robocar_mission import light, mission
 from robocar_mission.registry import STATIONS
-from sensor_msgs.msg import Image, LaserScan
+from sensor_msgs.msg import Image, Imu, LaserScan
 from std_msgs.msg import String
 
 
@@ -103,12 +103,16 @@ class MissionNode(Node):
         self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
 
         self.obs = mission.Observation(now=0.0)
+        self.imu_stamp = None
+        self.gyro_bias = 0.0
+        self.standing = False
         self.last_light = None
         self.last_state = None
         self.create_subscription(Image, '/camera/image_raw', self.on_image,
                                  qos_profile_sensor_data)
         self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self.on_odom, 10)
+        self.create_subscription(Imu, '/imu', self.on_imu, qos_profile_sensor_data)
         self.create_subscription(Vector3Stamped, '/lane_controller/telemetry', self.on_lane_error,
                                  10)
         self.create_subscription(TwistStamped, 'lane/cmd_vel', self.on_lane, 10)
@@ -154,7 +158,19 @@ class MissionNode(Node):
         self.obs.x, self.obs.y = p.x, p.y
         self.obs.yaw = yaw_of(msg.pose.pose.orientation)
         self.obs.speed = msg.twist.twist.linear.x
+        self.standing = abs(self.obs.speed) < 1e-3 and abs(msg.twist.twist.angular.z) < 1e-3
         self.mission.on_odom(self.now(), p.x, p.y, self.obs.speed)
+
+    def on_imu(self, msg):
+        t = seconds(msg.header.stamp)
+        w = msg.angular_velocity.z
+        # смещение нуля гироскопа оцениваем, пока робот стоит
+        if self.standing:
+            self.gyro_bias += 0.02 * (w - self.gyro_bias)
+        if self.imu_stamp is not None and 0.0 < t - self.imu_stamp < 0.5:
+            yaw = self.obs.gyro_yaw or 0.0
+            self.obs.gyro_yaw = yaw + (w - self.gyro_bias) * (t - self.imu_stamp)
+        self.imu_stamp = t
 
     def on_lane_error(self, msg):
         self.obs.lane_error = None if math.isnan(msg.vector.x) else msg.vector.x

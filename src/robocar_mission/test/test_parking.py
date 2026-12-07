@@ -1,0 +1,269 @@
+import math
+
+import numpy as np
+import pytest
+from robocar_mission import mission, parking
+from robocar_mission.registry import STATIONS
+
+CFG = parking.ParkingConfig()
+# трасса AutoRace 2026 в координатах мира: ряд из двух клеток, полоса вдоль него по +x
+CELLS = (-1.49, -0.41, 0.478, 1.168)
+DIVIDER = (-0.962, -0.94)
+CELL_X = {'left': (-1.48, -0.962), 'right': (-0.94, -0.422)}
+CELL_Y = (0.478, 1.158)
+MARKER_X = {'left': -1.22, 'right': -0.68}
+MARKER_Y = 0.85
+LANE_Y = 0.04
+BLUE = (154, 112, 61)
+GREY = (104, 97, 90)
+# корпус в base_link: задний и передний край, полуширина по колёсам
+BODY = [(-0.213, -0.108), (-0.213, 0.108), (0.066, 0.108), (0.066, -0.108)]
+
+
+def ground(width=640, height=480, cfg=CFG):
+    """Обратная проекция пикселей на пол: (вперёд, влево) в base_link, NaN выше горизонта."""
+    f = width / (2 * math.tan(cfg.camera_hfov / 2))
+    v, u = np.mgrid[0:height, 0:width].astype(float)
+    a = (u - (width - 1) / 2) / f
+    b = (v - (height - 1) / 2) / f
+    c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
+    den = s + b * c
+    ok = den > 1e-3
+    ahead = np.where(ok, cfg.camera_height * (c - b * s) / np.where(ok, den, 1.0), np.nan)
+    depth = c * ahead + s * cfg.camera_height
+    return cfg.camera_x + ahead, -a * depth
+
+
+GROUND = ground()
+
+
+def to_world(pose, fwd, left):
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    return x + c * fwd - s * left, y + s * fwd + c * left
+
+
+def render(pose):
+    """Кадр камеры с плоским полом: синие клетки (без линий разметки) и серое остальное."""
+    wx, wy = to_world(pose, *GROUND)
+    blue = (wx > CELLS[0]) & (wx < CELLS[1]) & (wy > CELLS[2]) & (wy < CELLS[3])
+    blue &= ~((wx > DIVIDER[0]) & (wx < DIVIDER[1]))
+    image = np.empty(wx.shape + (3,), np.uint8)
+    image[:] = GREY
+    image[blue] = BLUE
+    return image
+
+
+def ray_box(origin, angle, box):
+    """Дальность до прямоугольника (xmin, xmax, ymin, ymax) по лучу или inf."""
+    d = (math.cos(angle), math.sin(angle))
+    lo, hi = 0.0, math.inf
+    for k in range(2):
+        if abs(d[k]) < 1e-12:
+            if not box[2 * k] <= origin[k] <= box[2 * k + 1]:
+                return math.inf
+            continue
+        t1 = (box[2 * k] - origin[k]) / d[k]
+        t2 = (box[2 * k + 1] - origin[k]) / d[k]
+        lo, hi = max(lo, min(t1, t2)), min(hi, max(t1, t2))
+    return lo if lo <= hi and lo > 0 else math.inf
+
+
+def marker_box(occupied):
+    x = MARKER_X[occupied]
+    return (x - 0.06, x + 0.06, MARKER_Y - 0.09, MARKER_Y + 0.09)
+
+
+def scan(pose, occupied):
+    """Точки лидара (720 лучей) по коробу в base_link."""
+    box = marker_box(occupied)
+    origin = to_world(pose, CFG.lidar_x, 0.0)
+    points = []
+    for angle in np.linspace(-math.pi, math.pi, 720, endpoint=False):
+        r = ray_box(origin, pose[2] + angle, box)
+        if r < 12.0:
+            points.append((CFG.lidar_x + r * math.cos(angle), r * math.sin(angle)))
+    return np.array(points).reshape(-1, 2)
+
+
+def lane_command(pose):
+    """Регулятор полосы для проверки: держит y = LANE_Y и курс +x."""
+    x, y, yaw = pose
+    return 0.09, max(-0.95, min(0.95, -3.0 * (y - LANE_Y) - 2.0 * parking.wrap(yaw)))
+
+
+def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=True):
+    """Замкнутый контур станции на кинематической модели; журнал (t, поза, фаза, команда)."""
+    # одометрия — своё счисление: как в Gazebo занижает повороты на 6 %, начало и курс сдвинуты
+    # (мировым координатам не верим); гироскоп точен, но тоже со своим нулём
+    odom_scale = 0.94 if gyro else 1.0
+    station = parking.Parking(cfg, log=lambda text: None)
+    pose = list(start)
+    odom = [0.7, -0.3, 0.5]
+    dt = 1 / 15
+    path = 0.0
+    speed = 0.0
+    active = False
+    log = []
+    for i in range(int(seconds / dt)):
+        t = i * dt
+        lane_v, lane_w = lane_command(pose)
+        need_image = not active or station.phase == parking.FIND
+        obs = mission.Observation(
+            now=t, x=odom[0], y=odom[1], yaw=odom[2], speed=speed, path=path,
+            gyro_yaw=pose[2] - 1.0 if gyro else None,
+            lane_linear=lane_v, lane_angular=lane_w, lane_error=0.0,
+            scan_xy=scan(pose, occupied), scan_stamp=t,
+            image=render(pose) if need_image else None, image_stamp=t)
+        if not active:
+            active = station.should_start(obs)
+        command = station.step(obs) if active else (lane_v, lane_w)
+        if command is None:
+            log.append((t, tuple(pose), 'DONE', (0.0, 0.0)))
+            return station, log
+        v, w = command
+        log.append((t, tuple(pose), station.phase if active else 'CRUISE', (v, w)))
+        speed = v
+        pose[0] += v * math.cos(pose[2]) * dt
+        pose[1] += v * math.sin(pose[2]) * dt
+        pose[2] = parking.wrap(pose[2] + w * dt)
+        odom[0] += v * math.cos(odom[2]) * dt
+        odom[1] += v * math.sin(odom[2]) * dt
+        odom[2] = parking.wrap(odom[2] + odom_scale * w * dt)
+        path += abs(v) * dt
+    return station, log
+
+
+def body_world(pose):
+    return [to_world(pose, *corner) for corner in BODY]
+
+
+def test_registered_with_config():
+    assert STATIONS['PARKING'] is parking.Parking
+    parking.ParkingConfig().validate()
+
+
+@pytest.mark.parametrize('change', [
+    {'drive_speed': 0.3}, {'blue_no': 0.7}, {'edge_near': 2.0}, {'hold_time': 0.0},
+    {'edge_distance': (0.6, 0.2)},
+])
+def test_bad_config_rejected(change):
+    with pytest.raises(ValueError):
+        parking.ParkingConfig(**change).validate()
+
+
+def test_projection_matches_inverse():
+    fwd, left = GROUND[0][300:480:30, 0:640:40], GROUND[1][300:480:30, 0:640:40]
+    u, v = parking.project(fwd, left, CFG)
+    vv, uu = np.mgrid[300:480:30, 0:640:40]
+    assert np.allclose(u, uu, atol=1e-6) and np.allclose(v, vv, atol=1e-6)
+
+
+@pytest.mark.parametrize('pose', [(-1.75, LANE_Y, 0.0), (-1.6, LANE_Y + 0.05, 0.1)])
+def test_near_edge_of_cells(pose):
+    edge = parking.near_edge(parking.blue_mask(render(pose), CFG), CFG)
+    assert edge is not None
+    # край клеток y = 0.478 вдоль +x: в системе робота повёрнут на -yaw
+    assert edge.angle == pytest.approx(-pose[2], abs=0.02)
+    assert edge.distance == pytest.approx(CELLS[2] - pose[1], abs=0.02)
+
+
+@pytest.mark.parametrize('pose, expected', [
+    ((-1.8, LANE_Y, 0.0), True),     # выезд из поворота перед парковкой
+    ((-1.85, 0.08, -0.2), True),     # ещё доворачивает
+    ((-2.12, 1.1, -math.pi / 2), False),   # спуск по левой стороне: клетки сбоку за островом
+    ((-2.12, 1.35, -math.pi / 2), False),
+    ((-1.95, 0.25, -0.75), False),   # середина поворота
+    ((-0.2, LANE_Y, 0.0), False),    # парковка позади
+    ((-1.0, 1.72, math.pi), False),  # верхняя прямая (стройка)
+])
+def test_start_only_on_parking_straight(pose, expected):
+    station = parking.Parking(CFG, log=lambda text: None)
+    obs = mission.Observation(now=0.0, image=render(pose))
+    assert station.should_start(obs) is expected
+
+
+def test_box_center_from_visible_faces():
+    size = (0.12, 0.18)
+    center = np.array([0.5, 0.8])
+    # из точки (0, 0) видны южная грань (y = 0.71) и западная (x = 0.44)
+    south = np.column_stack((np.linspace(0.44, 0.56, 10), np.full(10, 0.71)))
+    west = np.column_stack((np.full(10, 0.44), np.linspace(0.71, 0.89, 10)))
+    pts = np.vstack((south, west))
+    assert parking.box_center(pts, (0.0, 0.0), size) == pytest.approx(center, abs=1e-9)
+    # точка обзора напротив боковой грани: видна только она
+    side = np.column_stack((np.full(10, 0.44), np.linspace(0.71, 0.89, 10)))
+    assert parking.box_center(side, (0.0, 0.8), size) == pytest.approx(center, abs=1e-9)
+
+
+@pytest.mark.parametrize('occupied', ['left', 'right'])
+def test_marker_found_and_free_cell_probed(occupied):
+    pose = (-1.45, LANE_Y, 0.0)
+    pts = scan(pose, occupied)
+    edge = parking.near_edge(parking.blue_mask(render(pose), CFG), CFG)
+    depth = edge.distance + CFG.marker_depth
+    center = parking.find_marker(pts, (CFG.lidar_x, 0.0), CFG, (depth - 0.15, depth + 0.15))
+    expected = (MARKER_X[occupied] - pose[0], MARKER_Y - LANE_Y)
+    assert center == pytest.approx(expected, abs=0.01)
+    share = parking.probe_blue(parking.blue_mask(render(pose), CFG), center, edge, +1, CFG)
+    assert (share >= CFG.blue_yes) if occupied == 'left' else (share <= CFG.blue_no)
+
+
+def test_clusters_split_far_groups():
+    a = np.column_stack((np.linspace(0, 0.1, 6), np.zeros(6)))
+    b = a + (0.5, 0.0)
+    groups = parking.clusters(np.vstack((a, b[:4])))
+    assert [len(g) for g in groups] == [6, 4]
+
+
+def inside(points, xs, ys):
+    return all(xs[0] < x < xs[1] and ys[0] < y < ys[1] for x, y in points)
+
+
+@pytest.mark.parametrize('occupied, start, gyro', [
+    ('left', (-1.95, LANE_Y, 0.0), True),
+    ('right', (-1.95, LANE_Y, 0.0), True),
+    ('left', (-1.85, LANE_Y + 0.06, -0.15), True),
+    ('right', (-1.75, LANE_Y - 0.05, 0.1), True),
+    ('right', (-1.95, LANE_Y, 0.0), False),
+])
+def test_parks_in_free_cell_and_returns_to_lane(occupied, start, gyro):
+    station, log = simulate(occupied, start, gyro=gyro)
+    assert log[-1][2] == 'DONE'
+    free = 'right' if occupied == 'left' else 'left'
+    held = [(t, pose) for t, pose, phase, cmd in log if phase == parking.HOLD]
+    assert held and held[-1][0] - held[0][0] >= 2.0
+    for _, pose in held:
+        assert inside(body_world(pose), CELL_X[free], CELL_Y)
+        assert pose[2] == pytest.approx(math.pi / 2, abs=0.06)
+    # корпус ни разу не заходил на короб
+    box = marker_box(occupied)
+    for _, pose, _, _ in log:
+        assert not any(box[0] < x < box[1] and box[2] < y < box[3] for x, y in body_world(pose))
+    # вернулся на полосу по курсу +x
+    end = log[-1][1]
+    assert end[1] == pytest.approx(LANE_Y, abs=0.06)
+    assert end[2] == pytest.approx(0.0, abs=0.05)
+    assert CELL_X[free][0] < end[0] < CELL_X[free][1]
+
+
+def test_gives_up_without_marker():
+    station = parking.Parking(CFG, log=lambda text: None)
+    pose = (-1.8, LANE_Y, 0.0)
+    assert station.should_start(mission.Observation(now=0.0, image=render(pose)))
+    obs = mission.Observation(now=0.1, image=render(pose), lane_linear=0.09, lane_angular=0.1,
+                              scan_xy=np.zeros((0, 2)), path=0.5)
+    assert station.step(obs) == (0.09, 0.1)
+    obs.path = 0.5 + CFG.give_up_path + 0.01
+    assert station.step(obs) is None
+
+
+def test_hold_waits_for_full_stop():
+    station = parking.Parking(CFG, log=lambda text: None)
+    station.phase = parking.HOLD
+    assert station.step(mission.Observation(now=0.0, speed=0.05)) == (0.0, 0.0)
+    assert station.step(mission.Observation(now=0.5, speed=0.0)) == (0.0, 0.0)
+    assert station.step(mission.Observation(now=2.9, speed=0.0)) == (0.0, 0.0)
+    assert station.phase == parking.HOLD
+    station.step(mission.Observation(now=3.0, speed=0.0))
+    assert station.phase == parking.EXIT

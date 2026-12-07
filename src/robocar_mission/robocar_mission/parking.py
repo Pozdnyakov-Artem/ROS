@@ -1,0 +1,446 @@
+"""Парковка передом: выбор свободной клетки, заезд, стоянка и выезд обратно на полосу."""
+
+from dataclasses import dataclass
+import math
+
+import cv2
+import numpy as np
+from robocar_mission.mission import Station
+
+# фазы станции
+FIND = 'FIND'
+APPROACH = 'APPROACH'
+TURN_IN = 'TURN_IN'
+ENTER = 'ENTER'
+HOLD = 'HOLD'
+EXIT = 'EXIT'
+TURN_OUT = 'TURN_OUT'
+
+
+@dataclass(frozen=True)
+class ParkingConfig:
+    # камера robocar: над полом 0.103 м, наклон 0.20 рад, HFOV 115 градусов
+    camera_x: float = 0.06
+    camera_height: float = 0.103
+    camera_pitch: float = 0.20
+    camera_hfov: float = 2.0071286
+    # лидар в base_link (для оценки центра короба важна точка обзора)
+    lidar_x: float = -0.130
+    # синие клетки в HSV
+    blue_lower: tuple = (95, 100, 70)
+    blue_upper: tuple = (118, 255, 255)
+    # ближний край клеток ищется на линиях вперёд edge_near..edge_far через edge_step
+    edge_near: float = 0.45
+    edge_far: float = 1.2
+    edge_step: float = 0.05
+    edge_left: tuple = (0.2, 1.3)
+    edge_rows: int = 8
+    # начало станции: край клеток слева на таком расстоянии и почти параллелен курсу
+    edge_distance: tuple = (0.25, 0.6)
+    edge_angle: float = 0.26
+    # короб занятой клетки: размер вдоль ряда и поперёк, глубина центра от края клеток
+    marker_size: tuple = (0.12, 0.18)
+    marker_depth: float = 0.37
+    marker_tolerance: float = 0.15
+    marker_points: int = 5
+    # шаг клеток вдоль ряда
+    cell_pitch: float = 0.54
+    # решение о клетке, когда короб впереди не дальше decide_ahead
+    decide_ahead: float = 0.8
+    # проба синего за коробом через клетку: полуширина вдоль ряда и глубина от края
+    probe_half: float = 0.12
+    probe_depth: tuple = (0.06, 0.30)
+    probe_min_samples: int = 20
+    blue_yes: float = 0.6
+    blue_no: float = 0.25
+    # base_link при стоянке глубже центра короба на столько (корпус по центру клетки)
+    park_offset: float = 0.04
+    # середина полосы ближе центра короба на столько: туда выезжать из клетки
+    lane_depth: float = 0.81
+    # движение
+    drive_speed: float = 0.15
+    min_speed: float = 0.03
+    turn_rate: float = 0.9
+    min_turn: float = 0.2
+    k_distance: float = 1.2
+    k_heading: float = 2.0
+    k_lateral: float = 2.0
+    position_tolerance: float = 0.01
+    yaw_tolerance: float = 0.03
+    # стоянка: регламент — не меньше 2 с после полной остановки
+    hold_time: float = 2.5
+    still_speed: float = 0.005
+    # сдаться, если за столько метров после начала короб и клетка не найдены
+    give_up_path: float = 2.0
+
+    def validate(self):
+        positive = (self.camera_height, self.camera_hfov, self.edge_step, self.edge_angle,
+                    self.marker_depth, self.marker_tolerance, self.cell_pitch, self.lane_depth,
+                    self.probe_half, self.drive_speed, self.min_speed, self.turn_rate,
+                    self.min_turn, self.k_distance, self.k_heading, self.position_tolerance,
+                    self.yaw_tolerance, self.hold_time, self.still_speed, self.give_up_path)
+        if not all(math.isfinite(v) and v > 0 for v in positive):
+            raise ValueError('параметры парковки должны быть положительными')
+        if not 0 < self.edge_near < self.edge_far:
+            raise ValueError('edge_near < edge_far')
+        pairs = (self.edge_left, self.edge_distance, self.probe_depth, self.marker_size)
+        if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:3]) or len(pairs[3]) != 2:
+            raise ValueError('диапазоны задаются парами (меньшее, большее)')
+        if not 0 <= self.blue_no < self.blue_yes <= 1:
+            raise ValueError('нужно 0 <= blue_no < blue_yes <= 1')
+        if self.min_speed > self.drive_speed or self.drive_speed > 0.25:
+            raise ValueError('скорость заезда в (min_speed, 0.25]: назад адаптер даёт до 0.25')
+        if self.edge_rows < 3 or self.marker_points < 1 or self.probe_min_samples < 1:
+            raise ValueError('слишком мало строк или точек')
+
+
+def wrap(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def clamp(value, limit):
+    return max(-limit, min(limit, value))
+
+
+def project(fwd, left, cfg, width=640, height=480):
+    """Точки пола (вперёд, влево) в base_link -> пиксели (u, v); NaN, если за камерой."""
+    f = width / (2.0 * math.tan(cfg.camera_hfov / 2.0))
+    c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
+    ahead = np.asarray(fwd, dtype=float) - cfg.camera_x
+    depth = c * ahead + s * cfg.camera_height
+    vertical = c * cfg.camera_height - s * ahead
+    ok = depth > 1e-3
+    depth = np.where(ok, depth, np.nan)
+    u = (width - 1) / 2 - f * np.asarray(left, dtype=float) / depth
+    v = (height - 1) / 2 + f * vertical / depth
+    return u, v
+
+
+def sample(mask, fwd, left, cfg):
+    """Значения маски в точках пола и признак попадания точки в кадр."""
+    height, width = mask.shape
+    u, v = project(fwd, left, cfg, width, height)
+    inside = np.isfinite(u) & np.isfinite(v)
+    ui = np.where(inside, np.round(np.nan_to_num(u)), -1).astype(int)
+    vi = np.where(inside, np.round(np.nan_to_num(v)), -1).astype(int)
+    inside &= (ui >= 0) & (ui < width) & (vi >= 0) & (vi < height)
+    hit = np.zeros(inside.shape, dtype=bool)
+    hit[inside] = mask[vi[inside], ui[inside]] > 0
+    return hit, inside
+
+
+def blue_mask(image, cfg):
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    return cv2.inRange(hsv, np.array(cfg.blue_lower, np.uint8),
+                       np.array(cfg.blue_upper, np.uint8))
+
+
+@dataclass
+class Edge:
+    """Ближний край ряда клеток в base_link: расстояние до линии и её угол к курсу."""
+
+    distance: float
+    angle: float
+    rows: int
+
+
+def near_edge(mask, cfg):
+    """Прямая ближнего края синих клеток слева или None."""
+    fwd = np.arange(cfg.edge_near, cfg.edge_far + 1e-9, cfg.edge_step)
+    left = np.arange(cfg.edge_left[0], cfg.edge_left[1], 0.01)
+    grid_f, grid_l = np.meshgrid(fwd, left, indexing='ij')
+    hit, _ = sample(mask, grid_f, grid_l, cfg)
+    # край — начало первой серии из трёх синих точек на строке
+    run = hit[:, :-2] & hit[:, 1:-1] & hit[:, 2:]
+    found = run.any(axis=1)
+    if found.sum() < cfg.edge_rows:
+        return None
+    f = fwd[found]
+    lat = left[np.argmax(run[found], axis=1)]
+    slope, offset = np.polyfit(f, lat, 1)
+    keep = np.abs(lat - (offset + slope * f)) < 0.03
+    if keep.sum() < cfg.edge_rows:
+        return None
+    slope, offset = np.polyfit(f[keep], lat[keep], 1)
+    angle = math.atan(slope)
+    return Edge(distance=offset * math.cos(angle), angle=angle, rows=int(keep.sum()))
+
+
+def clusters(points, gap=0.08):
+    """Связные группы точек (расстояние между соседями меньше gap), крупные первыми."""
+    left = list(range(len(points)))
+    groups = []
+    while left:
+        group = [left.pop()]
+        i = 0
+        while i < len(group):
+            d = np.hypot(*(points[left] - points[group[i]]).T) if left else np.array([])
+            near = [left[k] for k in np.flatnonzero(d < gap)]
+            left = [j for j in left if j not in near]
+            group += near
+            i += 1
+        groups.append(points[group])
+    return sorted(groups, key=len, reverse=True)
+
+
+def box_center(points, viewpoint, size):
+    """Центр короба, стороны которого параллельны осям, по видимым из viewpoint граням."""
+    center = []
+    for k in range(2):
+        rel = points[:, k] - viewpoint[k]
+        lo, hi = points[:, k].min(), points[:, k].max()
+        if (rel > 0).all():
+            center.append(lo + size[k] / 2)  # видна ближняя грань
+        elif (rel < 0).all():
+            center.append(hi - size[k] / 2)
+        else:
+            center.append((lo + hi) / 2)  # видна боковая грань целиком
+    return np.array(center)
+
+
+def rotate(points, angle):
+    c, s = math.cos(angle), math.sin(angle)
+    points = np.asarray(points, dtype=float)
+    return np.column_stack((c * points[:, 0] - s * points[:, 1],
+                            s * points[:, 0] + c * points[:, 1]))
+
+
+def find_marker(points, viewpoint, cfg, depth_range, along_range=(-0.8, 1.8)):
+    """Центр короба среди точек в системе ряда (x вдоль ряда, y вглубь) или None."""
+    if points is None or len(points) == 0:
+        return None
+    pts = np.asarray(points, dtype=float)
+    sel = pts[(pts[:, 1] >= depth_range[0]) & (pts[:, 1] <= depth_range[1])
+              & (pts[:, 0] >= along_range[0]) & (pts[:, 0] <= along_range[1])]
+    for group in clusters(sel):
+        if len(group) < cfg.marker_points:
+            break
+        span = group.max(axis=0) - group.min(axis=0)
+        if span[0] <= cfg.marker_size[0] + 0.1 and span[1] <= cfg.marker_size[1] + 0.1:
+            return box_center(group, viewpoint, cfg.marker_size)
+    return None
+
+
+def probe_blue(mask, marker, edge, step, cfg):
+    """Доля синего в клетке через одну от короба (step = +-1 вдоль ряда) или None."""
+    # всё в base_link: ряд идёт под углом edge.angle, вглубь — по нормали влево
+    u = np.array([math.cos(edge.angle), math.sin(edge.angle)])
+    n = np.array([-math.sin(edge.angle), math.cos(edge.angle)])
+    along = float(marker @ u) + step * cfg.cell_pitch
+    t = np.linspace(-cfg.probe_half, cfg.probe_half, 7)
+    d = np.linspace(cfg.probe_depth[0], cfg.probe_depth[1], 7) + edge.distance
+    tt, dd = np.meshgrid(t + along, d)
+    pts = tt[..., None] * u + dd[..., None] * n
+    hit, inside = sample(mask, pts[..., 0], pts[..., 1], cfg)
+    if inside.sum() < cfg.probe_min_samples:
+        return None
+    return float(hit[inside].mean())
+
+
+def course(obs):
+    """Курс для манёвров: по гироскопу, если есть (одометрия занижает развороты на месте)."""
+    return obs.gyro_yaw if obs.gyro_yaw is not None else obs.yaw
+
+
+def default_log(text):
+    print(f'[parking] {text}', flush=True)
+
+
+class Parking(Station):
+    """Клетка из двух, одна занята коробом; заезд передом, стоянка, выезд задом и разворот."""
+
+    name = 'PARKING'
+    Config = ParkingConfig
+
+    def __init__(self, cfg, log=default_log):
+        self.cfg = cfg
+        self.log = log
+        self.phase = None
+        self.edge = None
+        self.start_path = 0.0
+        self.row_yaws = []
+        # система ряда: x вдоль ряда по ходу, y вглубь клеток; поза робота в ней (счисление:
+        # путь по одометрии, курс по гироскопу или одометрии), цели — от центра короба
+        self.row_yaw = 0.0
+        self.x = self.y = self.yaw = 0.0
+        self.odom = None
+        self.marker = None
+        self.marker_count = 0
+        self.side = 0
+        self.hold_since = None
+        self.mask = None
+        self.last_edge = None
+
+    def look(self, obs):
+        if obs.image is None:
+            return None
+        self.mask = blue_mask(obs.image, self.cfg)
+        self.edge = near_edge(self.mask, self.cfg)
+        return self.edge
+
+    def should_start(self, obs):
+        edge = self.look(obs)
+        lo, hi = self.cfg.edge_distance
+        if edge is None or not lo <= edge.distance <= hi or abs(edge.angle) > self.cfg.edge_angle:
+            return False
+        self.phase = FIND
+        self.start_path = obs.path
+        self.row_yaws = [course(obs) + edge.angle]
+        self.last_edge = edge
+        self.log(f'ряд клеток слева: {edge.distance:.2f} м, угол {math.degrees(edge.angle):.1f}')
+        return True
+
+    def pose(self, obs):
+        """Обновлённая поза робота в системе ряда (x, y, курс)."""
+        yaw = wrap(course(obs) - self.row_yaw)
+        if self.odom is not None:
+            # путь со знаком — вдоль курса самой одометрии, направление — по новому курсу
+            dx, dy = obs.x - self.odom[0], obs.y - self.odom[1]
+            ds = dx * math.cos(obs.yaw) + dy * math.sin(obs.yaw)
+            mid = self.yaw + wrap(yaw - self.yaw) / 2
+            self.x += ds * math.cos(mid)
+            self.y += ds * math.sin(mid)
+        self.yaw = yaw
+        self.odom = (obs.x, obs.y)
+        return self.x, self.y, self.yaw
+
+    def step(self, obs):
+        handler = getattr(self, 'on_' + self.phase.lower())
+        return handler(obs)
+
+    def lane(self, obs):
+        if obs.lane_linear <= 0.0:
+            return 0.0, 0.0
+        return obs.lane_linear, obs.lane_angular
+
+    def on_find(self, obs):
+        if obs.path - self.start_path > self.cfg.give_up_path:
+            self.log('короб или свободная клетка не найдены, еду дальше по полосе')
+            return None
+        edge = self.look(obs)
+        if edge is not None:
+            self.row_yaws.append(course(obs) + edge.angle)
+            self.last_edge = edge
+        edge = self.last_edge
+        if edge is None or self.mask is None:
+            return self.lane(obs)
+        # точки лидара в системе ряда с началом в base_link
+        view = rotate([[self.cfg.lidar_x, 0.0]], -edge.angle)[0]
+        pts = rotate(obs.scan_xy, -edge.angle) if obs.scan_xy is not None else None
+        depth = edge.distance + self.cfg.marker_depth
+        tol = self.cfg.marker_tolerance
+        center = find_marker(pts, view, self.cfg, (depth - tol, depth + tol))
+        if center is None or center[0] > self.cfg.decide_ahead:
+            return self.lane(obs)
+        marker = rotate([center], edge.angle)[0]
+        share = probe_blue(self.mask, marker, edge, +1, self.cfg)
+        if share is None or self.cfg.blue_no < share < self.cfg.blue_yes:
+            return self.lane(obs)
+        # синий через клетку впереди -> короб в первой (левой) клетке, свободна следующая
+        self.side = 1 if share >= self.cfg.blue_yes else -1
+        self.row_yaw = math.atan2(np.mean(np.sin(self.row_yaws[-10:])),
+                                  np.mean(np.cos(self.row_yaws[-10:])))
+        self.x = self.y = 0.0
+        self.yaw = wrap(course(obs) - self.row_yaw)
+        self.odom = (obs.x, obs.y)
+        self.marker = rotate([marker], self.yaw)[0]
+        self.marker_count = 1
+        cell = 'правая' if self.side > 0 else 'левая'
+        self.log(f'короб: {self.marker[0]:+.2f} вдоль ряда, {self.marker[1]:.2f} вглубь; '
+                 f'синего за ним {share:.2f}; свободна {cell} клетка')
+        self.phase = APPROACH
+        return self.on_approach(obs)
+
+    def refine(self, obs, x, y, yaw):
+        """Уточнить центр короба по лидару, пока робот почти не вращается."""
+        if obs.scan_xy is None or len(obs.scan_xy) == 0:
+            return
+        pts = rotate(obs.scan_xy, yaw) + (x, y)
+        view = rotate([[self.cfg.lidar_x, 0.0]], yaw)[0] + (x, y)
+        near = np.hypot(*(pts - self.marker).T) < 0.25
+        if near.sum() < self.cfg.marker_points:
+            return
+        center = box_center(pts[near], view, self.cfg.marker_size)
+        if np.hypot(*(center - self.marker)) > 0.1:
+            return
+        self.marker_count += 1
+        self.marker = self.marker + (center - self.marker) / min(self.marker_count, 20)
+
+    def targets(self):
+        """Ось свободной клетки вдоль ряда, глубина base_link при стоянке и середина полосы."""
+        return (self.marker[0] + self.side * self.cfg.cell_pitch,
+                self.marker[1] + self.cfg.park_offset,
+                self.marker[1] - self.cfg.lane_depth)
+
+    def drive(self, error, limit):
+        """Скорость к цели на расстоянии error (со знаком) с ограничением и минимумом."""
+        v = clamp(self.cfg.k_distance * error, limit)
+        return math.copysign(max(abs(v), self.cfg.min_speed), v)
+
+    def heading(self, yaw, target):
+        return clamp(self.cfg.k_heading * wrap(target - yaw), self.cfg.turn_rate)
+
+    def turn(self, yaw, target, next_phase):
+        err = wrap(target - yaw)
+        if abs(err) < self.cfg.yaw_tolerance:
+            self.phase = next_phase
+            return 0.0, 0.0
+        w = clamp(self.cfg.k_heading * err, self.cfg.turn_rate)
+        return 0.0, math.copysign(max(abs(w), self.cfg.min_turn), w)
+
+    def on_approach(self, obs):
+        x, y, yaw = self.pose(obs)
+        self.refine(obs, x, y, yaw)
+        axis, _, lane = self.targets()
+        err = axis - x
+        if abs(err) < self.cfg.position_tolerance:
+            self.phase = TURN_IN
+            return 0.0, 0.0
+        v = self.drive(err, self.cfg.drive_speed)
+        # держать середину полосы; задним ходом знак поправки обратный
+        target = clamp(-math.copysign(self.cfg.k_lateral, v) * (y - lane), 0.3)
+        return v, self.heading(yaw, target)
+
+    def on_turn_in(self, obs):
+        return self.turn(self.pose(obs)[2], math.pi / 2, ENTER)
+
+    def on_hold(self, obs):
+        self.pose(obs)
+        if abs(obs.speed) >= self.cfg.still_speed:
+            self.hold_since = None
+        elif self.hold_since is None:
+            self.hold_since = obs.now
+        elif obs.now - self.hold_since >= self.cfg.hold_time:
+            self.phase = EXIT
+        return 0.0, 0.0
+
+    def on_enter(self, obs):
+        x, y, yaw = self.pose(obs)
+        self.refine(obs, x, y, yaw)
+        axis, depth, _ = self.targets()
+        err = depth - y
+        if err < self.cfg.position_tolerance:
+            self.phase = HOLD
+            self.hold_since = None
+            self.log(f'стоянка: ось клетки {x - axis:+.3f}, глубина {y:.3f} (цель {depth:.3f}), '
+                     f'курс {math.degrees(yaw):.1f}')
+            return 0.0, 0.0
+        target = math.pi / 2 + clamp(self.cfg.k_lateral * (x - axis), 0.3)
+        return self.drive(err, self.cfg.drive_speed), self.heading(yaw, target)
+
+    def on_exit(self, obs):
+        x, y, yaw = self.pose(obs)
+        axis, _, lane = self.targets()
+        err = y - lane
+        if err < self.cfg.position_tolerance:
+            self.phase = TURN_OUT
+            return 0.0, 0.0
+        target = math.pi / 2 - clamp(self.cfg.k_lateral * (x - axis), 0.3)
+        return -self.drive(err, self.cfg.drive_speed), self.heading(yaw, target)
+
+    def on_turn_out(self, obs):
+        command = self.turn(self.pose(obs)[2], 0.0, None)
+        if self.phase is None:
+            self.log('выехал на полосу')
+            return None
+        return command
