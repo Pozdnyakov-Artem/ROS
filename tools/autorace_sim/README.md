@@ -1,0 +1,73 @@
+# Проверка проезда в симуляторе AutoRace 2026
+
+Мировая поза робота берётся из Gazebo (`/world/autorace_2026/dynamic_pose/info`, около 60 Гц,
+через gz-transport, без ROS), геометрия лент — из мешей трассы (`surface-02` белая,
+`surface-03` жёлтая). Одометрия не используется.
+
+## Что считается выездом
+
+Разрешённая область — полоса вместе с обеими лентами. Пунктир у парковки достроен до сплошной
+ленты, стрелки, стоп-линия и клетки старта границами не считаются. Для каждого колеса
+(два ведущих с пятном контакта 22 мм и задняя опора) считается расстояние до внешнего края
+ленты:
+
+- `запас` (по регламенту) — у самой внутренней точки пятна контакта. Меньше нуля — пятно
+  целиком за внешним краем ленты, это **выезд**.
+- `строгий` — у самой внешней точки. Меньше нуля — колесо частично вышло за край (**заступ**,
+  по регламенту ещё не выезд).
+
+Точность растра 1 мм.
+
+## Команды (в контейнере, после `source /ws/env.sh`)
+
+```bash
+# записать проезд (120 с по часам симуляции) и получить отчёт
+python3 tools/autorace_sim/lane_monitor.py --out /ws/trials/run1 --duration 120
+
+# до конца круга (второе пересечение линии старта), но не дольше 300 с
+python3 tools/autorace_sim/lane_monitor.py --out /ws/trials/lap1 --duration 300 --laps 1
+
+# разобрать готовую траекторию ещё раз
+python3 tools/autorace_sim/lane_monitor.py --csv /ws/trials/run1/traj.csv
+
+# текущая мировая поза (ведущая ось): один раз или каждые 0.5 с
+python3 tools/autorace_sim/gt_pose.py
+python3 tools/autorace_sim/gt_pose.py --watch 0.5
+
+# тесты (симулятор не нужен)
+python3 -m pytest tools/autorace_sim
+```
+
+Запись останавливается по `--duration`, `--laps`, `--stop-on-exit` или по SIGINT/SIGTERM.
+Код возврата 1, если был выезд. Для станции парковки добавьте `--allow-parking`: клетки и
+въезд в них считаются разрешённой областью.
+
+В каталоге `--out`:
+
+- `report.txt` — итог, таблица по участкам (время, путь, средняя скорость, минимальные запасы,
+  число выездов и заступов), список событий с временем симуляции и местом;
+- `report.json` — то же для скриптов;
+- `traj.csv` — `t, x, y, z, roll, pitch, yaw, margin, margin_strict, section` на каждый отсчёт;
+- `map.png` — траектория на схеме трассы, выезды красным, заступы жёлтым.
+
+Участки заданы прямоугольниками в `track.py` (`SECTIONS`): `start_straight`, `turn_1`, `bumps`,
+`turn_2`, `zigzag`, `construction`, `turn_3`, `left_straight`, `turn_4`, `parking_straight`,
+`hairpin_1`, `gate_straight`, `hairpin_2`.
+
+## В своём скрипте
+
+```python
+import sys
+sys.path.insert(0, '/ws/tools/autorace_sim')
+from gt_pose import GroundTruth
+import lanecheck
+import track
+
+source = GroundTruth()                      # или GroundTruth(callback)
+t, x, y, z, roll, pitch, yaw = source.wait()
+course = track.load_track()
+rule, strict = lanecheck.wheel_margins(course, x, y, yaw)   # по колёсам: left, right, rear
+source.close()
+```
+
+Телепорт робота (`reset.sh`) рвёт траекторию: путь через разрыв не считается.
