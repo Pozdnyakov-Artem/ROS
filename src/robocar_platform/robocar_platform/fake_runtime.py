@@ -1,15 +1,17 @@
 """Имитация robocar_runtime r6 и Rover для симулятора: /cmd_vel -> /sim/cmd_vel."""
 
 from dataclasses import fields
+import signal
+import time
 
 from ardupilot_msgs.msg import Status
 from ardupilot_msgs.srv import ArmMotors, ModeSwitch
 from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import Odometry
 import rclpy
-from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from robocar_platform import fake_core
 from sensor_msgs.msg import LaserScan
@@ -147,17 +149,19 @@ class FakeRuntime(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = None
+    # сигналы обрабатываются здесь: симулятор держит последнюю команду, и без нуля при
+    # завершении робот ехал бы дальше (адаптер симулятора со своим сторожем в обход)
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    stopping = []
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, lambda *_: stopping.append(True))
+    node = FakeRuntime()
     try:
-        node = FakeRuntime()
-        rclpy.spin(node)
-    except (KeyboardInterrupt, ExternalShutdownException):
-        pass
+        while rclpy.ok() and not stopping:
+            rclpy.spin_once(node, timeout_sec=0.1)
     finally:
-        if node is not None:
-            if rclpy.ok():
-                node.sim_pub.publish(Twist())
-            node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        for _ in range(3):
+            node.sim_pub.publish(Twist())
+            time.sleep(0.05)
+        node.destroy_node()
+        rclpy.shutdown()
