@@ -121,6 +121,48 @@ mission:
     parking.hold_time: 2.5
     parking.still_speed: 0.005
     parking.give_up_path: 2.0
+    # шлагбаум: стоп-линия за 38 см до стрелы, стрела на 5 см над полом
+    gate:
+      camera_height: 0.103
+      camera_pitch: 0.20
+      camera_hfov: 2.0071286
+      white_min_value: 200
+      white_max_saturation: 60
+      line_half_width: 0.12
+      line_min_fraction: 0.7
+      line_max_thickness: 0.10
+      line_max_distance: 0.95
+      red_hue: [0, 8, 170, 179]
+      red_min_saturation: 100
+      red_min_value: 60
+      boom_min_depression: 0.026
+      boom_max_bearing: 0.6
+      raised_min_elevation: 0.17
+      closed_pixels: 30
+      open_pixels: 3
+      raised_pixels: 20
+      boom_bottom: 0.042
+      line_to_boom: 0.39
+      start_distance: 0.8
+      start_frames: 2
+      approach_speed: 0.08
+      # передний край корпуса до стоп-линии при остановке (регламент: не дальше 40 см)
+      stop_gap: 0.17
+      open_frames: 5
+      pass_distance: 0.8
+    # финиш: стоп за стартовым створом в бирюзовой зоне, до зоны торможения
+    finish:
+      teal_hue: [78, 98]
+      teal_min_saturation: 100
+      teal_min_value: 60
+      roi_top: 0.83
+      roi_left: 0.3
+      roi_right: 0.7
+      teal_fraction: 0.6
+      teal_frames: 2
+      min_path: 1.2
+      stop_after: 0.35
+      max_path: 3.4
 
 safety_gate:
   ros__parameters:

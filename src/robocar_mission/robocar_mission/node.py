@@ -108,6 +108,7 @@ class MissionNode(Node):
         self.standing = False
         self.last_light = None
         self.last_state = None
+        self.last_note = ''
         self.create_subscription(Image, '/camera/image_raw', self.on_image,
                                  qos_profile_sensor_data)
         self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
@@ -130,6 +131,11 @@ class MissionNode(Node):
             extra = f', путь {self.mission.path:.2f} м' if state != mission.WAIT_GREEN else ''
             self.get_logger().info(f'состояние {state}{extra}')
             self.last_state = state
+        # станция может описать, что она сейчас делает
+        note = getattr(self.mission.active, 'note', '')
+        if note and note != self.last_note:
+            self.get_logger().info(f'{state}: {note}, путь {self.mission.path:.2f} м')
+        self.last_note = note
         self.state_pub.publish(String(data=state))
 
     def on_image(self, msg):
