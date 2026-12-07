@@ -84,8 +84,8 @@ class ConstructionConfig:
         positive = (self.block_spacing, self.block_offset, self.block_length, self.block_width,
                     self.robot_half_width, self.amplitude, self.entry_length, self.exit_length,
                     self.speed, self.max_angular, self.heading_gain, self.lookahead,
-                    self.max_approach,
-                    self.start_distance, self.max_start_offset, self.max_start_heading,
+                    self.max_approach, self.start_distance, self.max_start_offset,
+                    self.max_start_heading,
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
                     self.inlier_distance, self.max_rms, self.lane_half_width, self.focus_length,
                     self.track_rms, self.max_blind_path)
