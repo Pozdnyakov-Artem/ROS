@@ -12,6 +12,7 @@
   <exec_depend>lane_controller</exec_depend>
   <exec_depend>robocar_mission</exec_depend>
   <exec_depend>robocar_safety</exec_depend>
+  <exec_depend>robocar_platform</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
