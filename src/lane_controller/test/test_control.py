@@ -28,6 +28,16 @@ def test_single_boundary_and_bright_background_are_not_lane():
     assert detect(frame(), replace(DetectorConfig(), yellow_left=False)).error is None
 
 
+@pytest.mark.parametrize('erase,side', [(slice(0, 200), 'white'), (slice(200, 400), 'yellow')])
+def test_single_line_mode_follows_one_boundary(erase, side):
+    image = frame()
+    image[:, erase] = 40
+    assert detect(image, DetectorConfig()).error is None
+    road = detect(image, replace(DetectorConfig(), single_line=True))
+    assert road.error is not None, side
+    # центр полосы лежит между линиями, а не на видимой границе
+    assert 100 < road.center[0] < 300
+
 def test_real_dt_and_reset():
     pid = PID(PidConfig(kp=0.0, ki=1.0, kd=0.0))
     assert pid.update(0.4, 1.0) == 0

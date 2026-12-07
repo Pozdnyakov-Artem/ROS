@@ -24,6 +24,9 @@ class DetectorConfig:
     target_radius: float = 0.46
     min_width_m: float = 0.18
     max_width_m: float = 0.49
+    lane_width_m: float = 0.31
+    # если пары границ нет, вести по одной линии со сдвигом на половину полосы
+    single_line: bool = False
     scan_count: int = 28
     min_pairs: int = 4
 
@@ -38,7 +41,7 @@ class DetectorConfig:
             raise ValueError('invalid camera calibration')
         if not 0.10 < self.near_radius < self.target_radius < self.far_radius <= 2:
             raise ValueError('invalid ground scan radii')
-        if not 0 < self.min_width_m < self.max_width_m <= 2:
+        if not 0 < self.min_width_m <= self.lane_width_m <= self.max_width_m <= 2:
             raise ValueError('invalid lane width interval')
         if not 3 <= self.min_pairs <= self.scan_count <= 40:
             raise ValueError('require 3 <= min_pairs <= scan_count <= 40')
@@ -81,6 +84,49 @@ def spans(mask, x, y, visible, angles):
             if 2 <= hi - lo and angles[hi - 1] - angles[lo] < 0.40]
 
 
+def candidates(radius, ls, rs, angles, cfg, side):
+    """Варианты центра на одной дуге: (центр, левый индекс, правый индекс)."""
+    if side is None:
+        found = []
+        for l in ls:
+            for r in rs:
+                if l >= r:
+                    continue
+                gap = 2 * radius * np.sin((angles[r] - angles[l]) / 2)
+                if cfg.min_width_m <= gap <= cfg.max_width_m:
+                    found.append(((angles[l] + angles[r]) / 2, l, r, abs(gap - cfg.lane_width_m)))
+        return found
+    half = cfg.lane_width_m / 2
+    if radius <= half:
+        return []
+    shift = np.arcsin(half / radius)
+    if side == 'right':
+        return [(angles[r] - shift, r, r, 0.0) for r in rs]
+    return [(angles[l] + shift, l, l, 0.0) for l in ls]
+
+
+def follow(arcs, angles, cfg, side):
+    """Самая длинная непрерывная цепочка центров по дугам от ближней к дальней."""
+    groups = []
+    trace = []
+    for radius, x, y, ls, rs in arcs:
+        connected = trace and radius - trace[-1][0] <= 0.08
+        anchor = trace[-1][1] if connected else 0.0
+        choices = []
+        for center, l, r, penalty in candidates(radius, ls, rs, angles, cfg, side):
+            jump = abs(center - anchor)
+            if not connected or jump <= 0.28:
+                choices.append((jump + penalty, l, r, center))
+        if not choices:
+            continue
+        _, l, r, center = min(choices)
+        if not connected:
+            trace = []
+            groups.append(trace)
+        trace.append((radius, center, (int(x[l]), int(y[l]), int(x[r]), int(y[r]))))
+    return max(groups, key=len, default=[])
+
+
 def detect(image, cfg):
     """Pair edges on arcs in the ground plane and project the target back to the image."""
     height, width = image.shape[:2]
@@ -94,35 +140,18 @@ def detect(image, cfg):
     white[top:bottom] = cv2.inRange(hsv, cfg.white_lower, cfg.white_upper)
     left, right = (yellow, white) if cfg.yellow_left else (white, yellow)
     angles = np.linspace(-1.12, 1.12, 481)
-    groups = []
-    trace = []
+    arcs = []
     for radius in np.linspace(cfg.near_radius, cfg.far_radius, cfg.scan_count):
         px, py = projection(width, height, radius, angles, cfg)
         x, y = np.rint(px).astype(int), np.rint(py).astype(int)
         visible = (0 <= x) & (x < width) & (top <= y) & (y < bottom)
-        ls = spans(left, x, y, visible, angles)
-        rs = spans(right, x, y, visible, angles)
-        connected = trace and radius - trace[-1][0] <= 0.08
-        anchor = trace[-1][1] if connected else 0.0
-        choices = []
-        for l in ls:
-            for r in rs:
-                if l >= r:
-                    continue
-                gap = 2 * radius * np.sin((angles[r] - angles[l]) / 2)
-                center = (angles[l] + angles[r]) / 2
-                if cfg.min_width_m <= gap <= cfg.max_width_m:
-                    jump = abs(center - anchor)
-                    if not connected or jump <= 0.28:
-                        choices.append((jump + abs(gap - 0.31), l, r, center))
-        if not choices:
-            continue
-        _, l, r, center = min(choices)
-        if not connected:
-            trace = []
-            groups.append(trace)
-        trace.append((radius, center, (int(x[l]), int(y[l]), int(x[r]), int(y[r]))))
-    trace = max(groups, key=len, default=[])
+        arcs.append((radius, x, y, spans(left, x, y, visible, angles),
+                     spans(right, x, y, visible, angles)))
+    trace = follow(arcs, angles, cfg, None)
+    if len(trace) < cfg.min_pairs and cfg.single_line:
+        # сначала правая граница (внешняя на левых поворотах), затем левая
+        trace = max(follow(arcs, angles, cfg, 'right'), follow(arcs, angles, cfg, 'left'),
+                    key=len)
     pairs = [entry[2] for entry in trace]
     if len(pairs) < cfg.min_pairs:
         return Detection(None, None, pairs, yellow, white, (top, bottom))

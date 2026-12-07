@@ -1,11 +1,11 @@
-"""Bridge camera images to bounded Twist commands and visual feedback."""
+"""Bridge camera images to bounded TwistStamped commands and visual feedback."""
 
 from dataclasses import asdict
 import math
 import time
 
 import cv2
-from geometry_msgs.msg import Twist, Vector3Stamped
+from geometry_msgs.msg import TwistStamped, Vector3Stamped
 from lane_controller.detector import DetectorConfig, debug_panel, detect
 from lane_controller.image_codec import from_bgr, to_bgr
 from lane_controller.pid import PID, PidConfig
@@ -31,7 +31,7 @@ class LaneController(Node):
         self.camera = self.create_subscription(
             Image, 'color/image', self.on_image,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
-        self.command = self.create_publisher(Twist, 'cmd_vel', 1)
+        self.command = self.create_publisher(TwistStamped, 'cmd_vel', 1)
         self.debug = self.create_publisher(Image, '~/debug/image', 1)
         self.telemetry = self.create_publisher(Vector3Stamped, '~/telemetry', 10)
         self.last_received = None
@@ -88,13 +88,16 @@ class LaneController(Node):
         return now
 
     def publish(self, status, error=None, angular=0.0):
-        twist = Twist()
+        command = TwistStamped()
+        command.header.stamp = self.get_clock().now().to_msg()
+        command.header.frame_id = 'base_link'
+        twist = command.twist
         if error is not None:
             twist.linear.x = self.settings['speed']
             twist.angular.z = angular
-        self.command.publish(twist)
+        self.command.publish(command)
         trace = Vector3Stamped()
-        trace.header.stamp = self.get_clock().now().to_msg()
+        trace.header.stamp = command.header.stamp
         trace.vector.x = float('nan') if error is None else error
         trace.vector.y = twist.angular.z
         trace.vector.z = twist.linear.x
