@@ -73,6 +73,7 @@ mission:
       red_min_value: 60
       boom_min_depression: 0.026
       boom_max_bearing: 0.6
+      raised_min_elevation: 0.17
       closed_pixels: 30
       open_pixels: 3
       raised_pixels: 20

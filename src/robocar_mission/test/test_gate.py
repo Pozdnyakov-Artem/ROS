@@ -76,6 +76,14 @@ def test_boom_states():
     assert gate.boom_state(down, up, CFG) is None
 
 
+def test_low_flag_alone_is_not_an_open_boom():
+    # из шпильки полосы опущенной стрелы вне сектора, а флажок чуть выше горизонта
+    image = np.full((480, 640, 3), ROAD, np.uint8)
+    image[185:199, 40:52] = RED
+    down, up, _ = gate.boom_pixels(image, CFG)
+    assert gate.boom_state(down, up, CFG) is None
+
+
 def test_red_off_the_lane_is_not_a_closed_boom():
     image = np.full((480, 640, 3), ROAD, np.uint8)
     image[230:260, 0:60] = RED

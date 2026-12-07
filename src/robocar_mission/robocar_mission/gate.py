@@ -34,10 +34,12 @@ class GateConfig:
     red_min_saturation: int = 100
     red_min_value: int = 60
     # опущенная стрела (5 см над полом) ниже камеры: её красное видно ниже горизонта
-    # хотя бы на boom_min_depression рад и не дальше boom_max_bearing рад от оси;
-    # поднятая стрела — красное выше этой границы
+    # хотя бы на boom_min_depression рад и не дальше boom_max_bearing рад от оси
     boom_min_depression: float = 0.026
     boom_max_bearing: float = 0.6
+    # поднятая стрела (до 0.41 м) — красное выше горизонта на raised_min_elevation рад;
+    # флажок опущенной стрелы (0.17 м) так высоко не виден
+    raised_min_elevation: float = 0.17
     closed_pixels: int = 30
     open_pixels: int = 3
     raised_pixels: int = 20
@@ -58,6 +60,7 @@ class GateConfig:
     def validate(self):
         positive = (self.camera_height, self.camera_hfov, self.line_half_width,
                     self.line_max_thickness, self.line_max_distance, self.boom_max_bearing,
+                    self.raised_min_elevation,
                     self.start_distance, self.approach_speed, self.stop_gap,
                     self.pass_distance, self.line_to_boom)
         if not all(math.isfinite(v) and v > 0 for v in positive):
@@ -134,17 +137,18 @@ def red_mask(bgr, cfg):
 
 
 def boom_pixels(image, cfg):
-    """Красное ниже горизонта перед роботом и выше него; нижняя строка красного внизу."""
+    """Красное опущенной стрелы (внизу перед роботом), поднятой (высоко) и нижняя строка."""
     height, width = image.shape[:2]
     f = focal(width, cfg)
     row = int(math.ceil(height / 2 + f * math.tan(cfg.boom_min_depression - cfg.camera_pitch)))
     row = min(max(row, 0), height)
     half = f * math.tan(cfg.boom_max_bearing)
     left, right = max(0, int(width / 2 - half)), min(width, int(width / 2 + half) + 1)
+    high = int(height / 2 - f * math.tan(cfg.raised_min_elevation + cfg.camera_pitch))
     red = red_mask(image, cfg)
     low = red[row:, left:right]
     down = int(np.count_nonzero(low))
-    up = int(np.count_nonzero(red[:row]))
+    up = int(np.count_nonzero(red[:max(high, 0)]))
     bottom = row + int(np.nonzero(low.any(axis=1))[0][-1]) if down else None
     return down, up, bottom
 
