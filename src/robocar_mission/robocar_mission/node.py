@@ -111,6 +111,8 @@ class MissionNode(Node):
         self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
 
         self.obs = mission.Observation(now=0.0)
+        # до первой одометрии в obs нули, которые станция не отличит от настоящей позы
+        self.odom_seen = False
         self.imu_stamp = None
         self.gyro_bias = 0.0
         self.standing = False
@@ -169,6 +171,7 @@ class MissionNode(Node):
 
     def on_odom(self, msg):
         p = msg.pose.pose.position
+        self.odom_seen = True
         self.obs.x, self.obs.y = p.x, p.y
         self.obs.yaw = yaw_of(msg.pose.pose.orientation)
         self.obs.speed = msg.twist.twist.linear.x
@@ -194,7 +197,7 @@ class MissionNode(Node):
         self.obs.now = self.now()
         self.obs.lane_linear = msg.twist.linear.x
         self.obs.lane_angular = msg.twist.angular.z
-        linear, angular = self.mission.step(self.obs)
+        linear, angular = self.mission.step(self.obs) if self.odom_seen else (0.0, 0.0)
         out = TwistStamped()
         out.header.stamp = self.get_clock().now().to_msg()
         out.header.frame_id = msg.header.frame_id or 'base_link'
