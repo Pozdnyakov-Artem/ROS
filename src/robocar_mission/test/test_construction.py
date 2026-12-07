@@ -73,7 +73,7 @@ def gate_range(scan_xy):
 
 
 def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1.0,
-        lane_seen=True, limit=80.0, boxes=None):
+        lane_seen=True, limit=80.0, boxes=None, noise=0.008):
     """Заезд по стройке в простой модели: унициклом управляет станция, лидар с шумом."""
     rng = np.random.default_rng(seed)
     boxes = boxes_of(side, extra) if boxes is None else boxes
@@ -83,13 +83,17 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
     odom = np.array((3.0, -1.5, 3.0))
     v = w = 0.0
     command = (0.09, 0.0)
+    # привод: команда доходит через 0.06 с и отрабатывается с постоянной времени 0.16 с
+    # (оценка по записям симулятора)
+    pending = [command] * 6
+    release = None
     scan, scan_stamp, t, dt = None, None, 0.0, 0.01
     out = {'clearance': [math.inf] * 3, 'gate': math.inf, 'wheel': 0.0, 'active': False,
-           'started_at': None, 'done': False, 'time': None, 'side': 0}
+           'started_at': None, 'done': False, 'time': None, 'side': 0, 'released': None}
     for tick in range(int(limit / dt)):
         t = tick * dt
         if tick % 10 == 0:
-            scan, scan_stamp = lidar(pose, boxes, rng), t
+            scan, scan_stamp = lidar(pose, boxes, rng, noise), t
             out['gate'] = min(out['gate'], gate_range(scan))
         if tick % 7 == 0:
             obs = mission.Observation(
@@ -99,15 +103,21 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
             if not out['active'] and station.should_start(obs):
                 out['active'], out['started_at'], out['side'] = True, tuple(pose), station.side
             if out['active']:
-                command = station.step(obs)
+                command = station.step(obs) if release is None else None
+                if command is None and release is None:
+                    out['done'], out['time'], release = True, t, t
+                    out['released'] = (*pose, w)
                 if command is None:
-                    out['done'], out['time'] = True, t
-                    break
+                    # регулятор полосы на прямой: едет прямо
+                    command = (obs.lane_linear, 0.0)
             else:
                 command = (obs.lane_linear, obs.lane_angular)
-        # привод отрабатывает команду с небольшим запаздыванием
-        v += (command[0] - v) * dt / 0.08
-        w += (command[1] - w) * dt / 0.08
+        if release is not None and t - release > 0.8:
+            break
+        pending.append(command)
+        applied = pending.pop(0)
+        v += (applied[0] - v) * dt / 0.16
+        w += (applied[1] - w) * dt / 0.16
         pose += (v * math.cos(pose[2]) * dt, v * math.sin(pose[2]) * dt, w * dt)
         odom += (odom_scale * v * math.cos(odom[2]) * dt, odom_scale * v * math.sin(odom[2]) * dt,
                  odom_scale * w * dt)
@@ -232,6 +242,15 @@ def test_path_is_continuous_with_matching_heading():
         assert np.abs(np.tan(headings) - slope)[2:-2].max() < 0.03
 
 
+def test_path_ends_straight_on_lane_axis():
+    done = CFG.phase + 2 * CFG.block_spacing + CFG.exit_hold + CFG.exit_length
+    for side in (1, -1):
+        y, heading, curvature = construction.path(done - 0.001, side, CFG)
+        # в конце возврата нет ни смещения, ни перекоса, ни кривизны
+        assert abs(y) < 1e-4 and abs(heading) < 0.01 and abs(curvature) < 0.5
+        assert construction.path(done + 0.01, side, CFG) == (0.0, 0.0, 0.0)
+
+
 def test_steer_returns_to_path_within_limits():
     x = -1.0  # прямой участок до захода: путь идёт по оси
     assert construction.steer((x, 0.0, 0.0), 1, CFG) == pytest.approx((CFG.speed, 0.0))
@@ -313,9 +332,12 @@ def test_drives_around_blocks_without_touching(side, start):
     assert min(out['clearance']) > 0.05
     assert out['gate'] > 0.40
     assert out['wheel'] < 0.30
-    # возврат на ось полосы почти без перекоса
+    # управление отдано на оси полосы, без перекоса и почти без вращения
+    x, y, th, rate = out['released']
+    assert abs(y) < 0.015 and abs(th) < 0.06 and abs(rate) < 0.15
+    # после отдачи робот не доворачивает по инерции
     assert abs(out['pose'][1]) < 0.02
-    assert abs(out['pose'][2]) < 0.12
+    assert abs(out['pose'][2]) < 0.06
 
 
 def test_follows_blocks_placed_off_the_marks():
@@ -328,6 +350,13 @@ def test_follows_blocks_placed_off_the_marks():
         assert out['done'] and out['side'] == side
         assert min(out['clearance']) > 0.04
         assert out['gate'] > 0.40
+
+
+def test_tolerates_noisier_lidar():
+    for side in (1, -1):
+        out = run(side, seed=11, noise=0.02)
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.05
 
 
 def test_survives_odometry_error_and_parking_marker():
@@ -343,7 +372,8 @@ def test_releases_after_extra_distance_when_lane_is_lost():
     seen = run(1, seed=9)
     lost = run(1, seed=9, lane_seen=False)
     assert seen['done'] and lost['done']
-    assert lost['pose'][0] - seen['pose'][0] == pytest.approx(CFG.release_extra, abs=0.03)
+    assert lost['released'][0] - seen['released'][0] == pytest.approx(CFG.release_extra,
+                                                                      abs=0.03)
 
 
 def test_station_is_registered_and_runs_in_mission():

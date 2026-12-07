@@ -25,10 +25,14 @@ class ConstructionConfig:
     amplitude: float = 0.15
     phase: float = -0.01
     entry_length: float = 0.40
-    # после третьего блока ещё exit_hold прямо (хвост рядом с блоком), потом возврат на ось
-    exit_hold: float = 0.08
+    # после третьего блока ещё exit_hold прямо (хвост рядом с блоком), возврат на ось
+    # за exit_length и exit_settle по оси, чтобы робот отдал управление без вращения
+    exit_hold: float = 0.10
     exit_length: float = 0.28
+    exit_settle: float = 0.02
     speed: float = 0.10
+    # упреждение поворота вдоль пути, м (скорость на запаздывание привода около 0.2 с)
+    turn_lead: float = 0.02
     max_angular: float = 1.0
     heading_gain: float = 3.0
     # на каком расстоянии вдоль пути гасится боковая ошибка и предел угла выхода на путь
@@ -83,9 +87,10 @@ class ConstructionConfig:
             raise ValueError('размеры, скорости и допуски стройки должны быть положительными')
         if not 0 <= self.min_start_distance < self.start_distance:
             raise ValueError('min_start_distance вне [0, start_distance)')
-        if min(self.release_extra, self.exit_hold, self.far_weight) < 0 \
+        if min(self.release_extra, self.exit_hold, self.exit_settle, self.far_weight) < 0 \
                 or not math.isfinite(self.focus_ahead) or not 0 < self.fit_gain <= 1:
-            raise ValueError('release_extra, exit_hold, far_weight >= 0, fit_gain в (0, 1]')
+            raise ValueError('release_extra, exit_hold, exit_settle, far_weight >= 0, '
+                             'fit_gain в (0, 1]')
         if not 0 <= self.max_stray_fraction < 1 or not 0 < self.count_share <= 1:
             raise ValueError('max_stray_fraction вне [0, 1) или count_share вне (0, 1]')
         if not self.rival_ratio >= 1:
@@ -238,7 +243,8 @@ def find_blocks(scan_xy, cfg):
 def path(x, side, cfg):
     """Траектория оси колёс в точке x: боковое смещение, курс и кривизна."""
     # заход от оси полосы к свободной стороне первого блока, косинусоида между
-    # блоками (вершины напротив блоков) и возврат на ось после третьего
+    # блоками (вершины напротив блоков), после третьего немного прямо и плавный
+    # возврат на ось: в его конце кривизна нулевая, робот перестаёт поворачивать
     a = -side * cfg.amplitude
     start = cfg.phase
     end = cfg.phase + 2 * cfg.block_spacing
@@ -249,12 +255,16 @@ def path(x, side, cfg):
         y, dy, ddy = a * math.cos(u), -a * k * math.sin(u), -a * k * k * math.cos(u)
     elif end < x <= leave:
         y, dy, ddy = a, 0.0, 0.0
-    elif start - cfg.entry_length < x < start or leave < x < leave + cfg.exit_length:
-        length, origin = (cfg.entry_length, start) if x < start else (cfg.exit_length, leave)
-        k = math.pi / length
-        u = k * (x - origin)
+    elif start - cfg.entry_length < x < start:
+        k = math.pi / cfg.entry_length
+        u = k * (x - start)
         y = a * (1 + math.cos(u)) / 2
         dy, ddy = -a * k * math.sin(u) / 2, -a * k * k * math.cos(u) / 2
+    elif leave < x < leave + cfg.exit_length:
+        t = (x - leave) / cfg.exit_length
+        y = a * (1 - t ** 3 * (6 * t * t - 15 * t + 10))
+        dy = -a * 30 * t * t * (t - 1) ** 2 / cfg.exit_length
+        ddy = -a * 60 * t * (2 * t * t - 3 * t + 1) / cfg.exit_length ** 2
     else:
         y, dy, ddy = 0.0, 0.0, 0.0
     return y, math.atan(dy), ddy / (1 + dy * dy) ** 1.5
@@ -270,7 +280,9 @@ def steer(pose, side, cfg):
     error = wrap(th_ref - approach - th)
     # при большой ошибке курса сначала доворот, потом ход
     linear = cfg.speed * max(0.3, math.cos(error))
-    angular = linear * curvature + cfg.heading_gain * error
+    # поворот по траектории задаётся с упреждением на запаздывание привода
+    ahead = path(x + cfg.turn_lead * math.cos(th_ref), side, cfg)[2]
+    angular = linear * ahead + cfg.heading_gain * error
     return linear, max(-cfg.max_angular, min(cfg.max_angular, angular))
 
 
@@ -362,7 +374,8 @@ class Construction(Station):
             self.correct(obs)
         pose = self.from_odom(obs.x, obs.y, obs.yaw)
         cfg = self.cfg
-        done = cfg.phase + 2 * cfg.block_spacing + cfg.exit_hold + cfg.exit_length
+        done = cfg.phase + 2 * cfg.block_spacing + cfg.exit_hold + cfg.exit_length \
+            + cfg.exit_settle
         # после выхода управление возвращается регулятору, когда он видит полосу
         if pose[0] >= done and (obs.lane_error is not None
                                 or pose[0] >= done + cfg.release_extra):
