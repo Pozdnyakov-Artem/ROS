@@ -37,6 +37,10 @@ lane_controller:
 mission:
   ros__parameters:
     start_state: WAIT_GREEN
+    # порядок станций после торможения (пусто — только полоса)
+    stations: ['']
+    laser_x: -0.130
+    laser_yaw: 3.141592653589793
     green_frames: 3
     # разгон: от первого створа до остановки не дольше 12 с
     runup_speed: 0.28
@@ -60,6 +64,8 @@ safety_gate:
     max_scan_age: 0.5
     obstacle_distance: 0.35
     command_timeout: 0.3
-    scan_forward_angle: 3.141592653589793
-    scan_half_width: 0.35
+    laser_x: -0.130
+    laser_yaw: 3.141592653589793
+    front_x: 0.066
+    corridor_half_width: 0.14
     rate: 20.0

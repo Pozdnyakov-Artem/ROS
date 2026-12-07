@@ -1,23 +1,28 @@
 """Узел стейт-машины: между регулятором полосы и защитным остановом."""
 
+from dataclasses import fields
+import math
+
 import cv2
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import TwistStamped, Vector3Stamped
 from nav_msgs.msg import Odometry
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
 from robocar_mission import light, mission
-from sensor_msgs.msg import Image
+from robocar_mission.registry import STATIONS
+from sensor_msgs.msg import Image, LaserScan
 from std_msgs.msg import String
 
 
-def top_bgr(msg, fraction):
-    """Верхняя часть кадра rgb8/bgr8 как массив BGR (учитывает step)."""
+def to_bgr(msg, rows=None):
+    """Кадр rgb8/bgr8 (или его верхние rows строк) как смежный массив BGR."""
     if msg.encoding not in ('rgb8', 'bgr8'):
         raise ValueError(f'кодировка {msg.encoding} не поддерживается')
-    rows = max(1, int(fraction * msg.height))
+    rows = msg.height if rows is None else max(1, min(rows, msg.height))
     data = np.frombuffer(msg.data, np.uint8, count=rows * msg.step)
     image = data.reshape(rows, msg.step)[:, :msg.width * 3].reshape(rows, msg.width, 3)
     # срез [..., ::-1] даёт несмежный массив, на нём cv2 считает неверно
@@ -26,41 +31,90 @@ def top_bgr(msg, fraction):
     return np.ascontiguousarray(image)
 
 
+def top_bgr(msg, fraction):
+    return to_bgr(msg, int(fraction * msg.height))
+
+
+def scan_to_base(msg, laser_x, laser_yaw):
+    """Точки скана в base_link, массив (N, 2); дальности вне [range_min, range_max] отброшены."""
+    r = np.asarray(msg.ranges, dtype=float)
+    a = msg.angle_min + msg.angle_increment * np.arange(r.size)
+    ok = np.isfinite(r) & (r >= msg.range_min) & (r <= msg.range_max)
+    r, a = r[ok], a[ok]
+    lx, ly = r * np.cos(a), r * np.sin(a)
+    c, s = math.cos(laser_yaw), math.sin(laser_yaw)
+    return np.column_stack((laser_x + c * lx - s * ly, s * lx + c * ly))
+
+
+def declare_config(node, prefix, cls):
+    """Параметры prefix.<поле> из dataclass cls (кортежи — как списки)."""
+    defaults = cls()
+    values = {}
+    for f in fields(cls):
+        default = getattr(defaults, f.name)
+        name = f'{prefix}.{f.name}' if prefix else f.name
+        node.declare_parameter(name, list(default) if isinstance(default, tuple) else default)
+        value = node.get_parameter(name).value
+        values[f.name] = tuple(value) if isinstance(default, tuple) else value
+    cfg = cls(**values)
+    if hasattr(cfg, 'validate'):
+        cfg.validate()
+    return cfg
+
+
+def seconds(stamp):
+    return Time.from_msg(stamp).nanoseconds / 1e9
+
+
+def yaw_of(q):
+    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+
+
 class MissionNode(Node):
 
     def __init__(self):
         super().__init__('mission')
-        m, lc = mission.MissionConfig(), light.LightConfig()
-        for name in ('green_frames', 'runup_speed', 'brake_distance', 'stop_margin',
-                     'stop_time', 'still_speed'):
-            self.declare_parameter(name, getattr(m, name))
+        self.mission_cfg = declare_config(self, '', mission.MissionConfig)
+        lc = light.LightConfig()
         for name in ('top_fraction', 'min_saturation', 'min_value', 'min_pixels'):
             self.declare_parameter('light_' + name, getattr(lc, name))
         for name in ('red_hue', 'yellow_hue', 'green_hue'):
             self.declare_parameter('light_' + name, list(getattr(lc, name)))
         self.declare_parameter('start_state', mission.WAIT_GREEN)
+        self.declare_parameter('stations', [''])
+        # лидар на robocar: 0.130 м позади оси колёс, повёрнут на pi
+        self.declare_parameter('laser_x', -0.130)
+        self.declare_parameter('laser_yaw', math.pi)
 
         get = self.get_parameter
-        self.mission_cfg = mission.MissionConfig(**{
-            name: get(name).value for name in ('green_frames', 'runup_speed', 'brake_distance',
-                                               'stop_margin', 'stop_time', 'still_speed')})
-        self.mission_cfg.validate()
         values = {name: get('light_' + name).value for name in (
             'top_fraction', 'min_saturation', 'min_value', 'min_pixels')}
         values.update({name: tuple(get('light_' + name).value)
                        for name in ('red_hue', 'yellow_hue', 'green_hue')})
         self.light_cfg = light.LightConfig(**values)
         self.light_cfg.validate()
-        self.mission = mission.Mission(self.mission_cfg, get('start_state').value)
+        stations = []
+        for name in [n for n in get('stations').value if n]:
+            if name not in STATIONS:
+                raise ValueError(f'станция {name} не зарегистрирована: {sorted(STATIONS)}')
+            cls = STATIONS[name]
+            stations.append(cls(declare_config(self, name.lower(), cls.Config)))
+        self.mission = mission.Mission(self.mission_cfg, stations, get('start_state').value)
+        self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
+
+        self.obs = mission.Observation(now=0.0)
         self.last_light = None
         self.last_state = None
-
         self.create_subscription(Image, '/camera/image_raw', self.on_image,
                                  qos_profile_sensor_data)
+        self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Odometry, '/odom', self.on_odom, 10)
+        self.create_subscription(Vector3Stamped, '/lane_controller/telemetry', self.on_lane_error,
+                                 10)
         self.create_subscription(TwistStamped, 'lane/cmd_vel', self.on_lane, 10)
         self.publisher = self.create_publisher(TwistStamped, 'cmd_vel_raw', 10)
         self.state_pub = self.create_publisher(String, 'mission/state', 10)
+        self.get_logger().info(f'станции: {[s.name for s in stations]}')
         self.report()
 
     def now(self):
@@ -75,28 +129,41 @@ class MissionNode(Node):
         self.state_pub.publish(String(data=state))
 
     def on_image(self, msg):
-        if self.mission.state != mission.WAIT_GREEN:
-            return
         try:
-            counts = light.light_counts(top_bgr(msg, self.light_cfg.top_fraction),
-                                        self.light_cfg)
+            if self.mission.state == mission.WAIT_GREEN:
+                top = top_bgr(msg, self.light_cfg.top_fraction)
+                counts = light.light_counts(top, self.light_cfg)
+                state = light.light_state(counts, self.light_cfg)
+                if state != self.last_light:
+                    self.get_logger().info(f'светофор: {state} {counts}')
+                    self.last_light = state
+                self.mission.on_light(state)
+                self.report()
+            else:
+                self.obs.image = to_bgr(msg)
+                self.obs.image_stamp = seconds(msg.header.stamp)
         except ValueError as exc:
             self.get_logger().warning(str(exc), throttle_duration_sec=2.0)
-            return
-        state = light.light_state(counts, self.light_cfg)
-        if state != self.last_light:
-            self.get_logger().info(f'светофор: {state} {counts}')
-            self.last_light = state
-        self.mission.on_light(state)
-        self.report()
+
+    def on_scan(self, msg):
+        self.obs.scan_xy = scan_to_base(msg, *self.laser)
+        self.obs.scan_stamp = seconds(msg.header.stamp)
 
     def on_odom(self, msg):
         p = msg.pose.pose.position
-        self.mission.on_odom(self.now(), p.x, p.y, msg.twist.twist.linear.x)
+        self.obs.x, self.obs.y = p.x, p.y
+        self.obs.yaw = yaw_of(msg.pose.pose.orientation)
+        self.obs.speed = msg.twist.twist.linear.x
+        self.mission.on_odom(self.now(), p.x, p.y, self.obs.speed)
+
+    def on_lane_error(self, msg):
+        self.obs.lane_error = None if math.isnan(msg.vector.x) else msg.vector.x
 
     def on_lane(self, msg):
-        linear, angular = self.mission.command(self.now(), msg.twist.linear.x,
-                                               msg.twist.angular.z)
+        self.obs.now = self.now()
+        self.obs.lane_linear = msg.twist.linear.x
+        self.obs.lane_angular = msg.twist.angular.z
+        linear, angular = self.mission.step(self.obs)
         out = TwistStamped()
         out.header.stamp = self.get_clock().now().to_msg()
         out.header.frame_id = msg.header.frame_id or 'base_link'

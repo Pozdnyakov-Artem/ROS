@@ -29,19 +29,21 @@ class Limits:
             raise ValueError('future_tolerance должен быть неотрицательным')
 
 
-def wrap(angle):
-    return math.atan2(math.sin(angle), math.cos(angle))
-
-
-def front_min_range(ranges, angle_min, angle_increment, range_min, range_max,
-                    forward_angle, half_width):
-    """Минимальная дальность в секторе forward_angle ± half_width (углы в кадре лидара)."""
+def corridor_min_range(ranges, angle_min, angle_increment, range_min, range_max,
+                       laser_x, laser_yaw, front_x, half_width):
+    """Минимальная дальность лидара среди точек в коридоре перед корпусом."""
+    # точка скана переводится в base_link (лидар в laser_x, повёрнут на laser_yaw)
+    # и учитывается, если |y| <= half_width и она не позади переднего края front_x
     best = math.inf
+    c, s = math.cos(laser_yaw), math.sin(laser_yaw)
     for i, value in enumerate(ranges):
         if not math.isfinite(value) or value < range_min or value > range_max:
             continue
         angle = angle_min + i * angle_increment
-        if abs(wrap(angle - forward_angle)) <= half_width:
+        lx, ly = value * math.cos(angle), value * math.sin(angle)
+        x = laser_x + c * lx - s * ly
+        y = s * lx + c * ly
+        if abs(y) <= half_width and x >= front_x - 0.02:
             best = min(best, value)
     return best
 

@@ -27,9 +27,12 @@ class SafetyGate(Node):
         self.declare_parameter('max_scan_age', defaults.max_scan_age)
         self.declare_parameter('obstacle_distance', defaults.obstacle_distance)
         self.declare_parameter('command_timeout', defaults.command_timeout)
-        # лидар на robocar повёрнут на pi: «вперёд» в кадре скана — угол pi
-        self.declare_parameter('scan_forward_angle', math.pi)
-        self.declare_parameter('scan_half_width', 0.35)
+        # лидар на robocar: 0.130 м позади оси колёс, повёрнут на pi
+        self.declare_parameter('laser_x', -0.130)
+        self.declare_parameter('laser_yaw', math.pi)
+        # передний край корпуса и полуширина коридора (колёса 0.216 м + запас)
+        self.declare_parameter('front_x', 0.066)
+        self.declare_parameter('corridor_half_width', 0.14)
         self.declare_parameter('rate', 20.0)
         self.declare_parameter('frame_id', 'base_link')
 
@@ -37,8 +40,8 @@ class SafetyGate(Node):
             'max_frame_age', 'max_scan_age', 'obstacle_distance', 'command_timeout')}
         self.limits = gate.Limits(**p)
         self.limits.validate()
-        self.forward = float(self.get_parameter('scan_forward_angle').value)
-        self.half_width = float(self.get_parameter('scan_half_width').value)
+        self.geometry = tuple(float(self.get_parameter(name).value) for name in (
+            'laser_x', 'laser_yaw', 'front_x', 'corridor_half_width'))
         self.frame_id = self.get_parameter('frame_id').value
         rate = float(self.get_parameter('rate').value)
 
@@ -67,9 +70,9 @@ class SafetyGate(Node):
 
     def on_scan(self, msg):
         self.scan_stamp = seconds(msg.header.stamp)
-        self.front_min = gate.front_min_range(
+        self.front_min = gate.corridor_min_range(
             msg.ranges, msg.angle_min, msg.angle_increment, msg.range_min, msg.range_max,
-            self.forward, self.half_width)
+            *self.geometry)
 
     def on_command(self, msg):
         self.command_time = self.now()

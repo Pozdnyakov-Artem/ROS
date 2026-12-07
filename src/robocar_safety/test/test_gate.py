@@ -50,34 +50,40 @@ def scan(ranges):
             'range_min': 0.05, 'range_max': 12.0}
 
 
-def test_front_sector_is_around_pi_for_rotated_lidar():
-    ranges = [5.0] * 720
-    ranges[0] = 0.2    # угол -pi: впереди робота
-    ranges[360] = 0.1  # угол 0: сзади робота
-    assert gate.front_min_range(**scan(ranges), forward_angle=math.pi,
-                                half_width=0.35) == pytest.approx(0.2)
+GEOMETRY = {'laser_x': -0.130, 'laser_yaw': math.pi, 'front_x': 0.066, 'half_width': 0.14}
 
 
-def test_sector_wraps_around_pi():
+def index_of(angle, n=720):
+    return round((angle + math.pi) / (2 * math.pi / n)) % n
+
+
+def test_obstacle_straight_ahead_is_in_corridor():
     ranges = [5.0] * 720
-    ranges[719] = 0.3  # угол около +pi
-    assert gate.front_min_range(**scan(ranges), forward_angle=math.pi,
-                                half_width=0.35) == pytest.approx(0.3)
+    ranges[index_of(-math.pi)] = 0.30  # угол pi в кадре лидара = вперёд по base_link
+    ranges[index_of(0.0)] = 0.10       # сзади робота
+    assert gate.corridor_min_range(**scan(ranges), **GEOMETRY) == pytest.approx(0.30)
+
+
+def test_block_beside_robot_is_outside_corridor():
+    # блок стройки сбоку: 0.25 м вперёд от лидара и 0.20 м влево от оси
+    x, y = 0.25, 0.20
+    lx, ly = -x, -y  # кадр лидара повёрнут на pi
+    ranges = [5.0] * 720
+    ranges[index_of(math.atan2(ly, lx))] = math.hypot(lx, ly)
+    assert gate.corridor_min_range(**scan(ranges), **GEOMETRY) == 5.0
+
+
+def test_points_behind_front_edge_are_ignored():
+    ranges = [5.0] * 720
+    ranges[index_of(-math.pi)] = 0.15  # x = 0.02 < переднего края 0.066 - 0.02
+    assert gate.corridor_min_range(**scan(ranges), **GEOMETRY) == 5.0
 
 
 def test_invalid_ranges_are_ignored():
     ranges = [math.inf] * 720
-    ranges[0] = 0.01  # ближе range_min
-    ranges[1] = math.nan
-    assert gate.front_min_range(**scan(ranges), forward_angle=math.pi,
-                                half_width=0.35) == math.inf
-
-
-def test_side_obstacle_outside_sector():
-    ranges = [5.0] * 720
-    ranges[540] = 0.1  # угол pi/2: сбоку
-    assert gate.front_min_range(**scan(ranges), forward_angle=math.pi,
-                                half_width=0.35) == 5.0
+    ranges[index_of(-math.pi)] = 0.01  # ближе range_min
+    ranges[index_of(-math.pi) + 1] = math.nan
+    assert gate.corridor_min_range(**scan(ranges), **GEOMETRY) == math.inf
 
 
 def test_bad_limits_rejected():
