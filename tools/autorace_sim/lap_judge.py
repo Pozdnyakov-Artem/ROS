@@ -41,11 +41,16 @@ BLOCK = (0.085, 0.180)
 FRONT, REAR, HALF = 0.066, -0.213, 0.108
 
 
-def gz_pose(name):
-    out = subprocess.run(['gz', 'model', '-m', name, '-p'], capture_output=True,
-                         text=True).stdout
-    nums = re.findall(r'\[([-\d.e]+) ([-\d.e]+) ([-\d.e]+)\]', out)
-    return tuple(float(v) for v in nums[0]) if nums else None
+def gz_pose(name, tries=5):
+    # gz model иногда не отвечает под нагрузкой — повторяем
+    for _ in range(tries):
+        out = subprocess.run(['gz', 'model', '-m', name, '-p'], capture_output=True,
+                             text=True).stdout
+        nums = re.findall(r'\[([-\d.e]+) ([-\d.e]+) ([-\d.e]+)\]', out)
+        if nums:
+            return tuple(float(v) for v in nums[0])
+        time.sleep(0.5)
+    return None
 
 
 def track_control(*args):
@@ -136,8 +141,14 @@ def score(data, t_green, t_gate_open, blocks_before, blocks_after, track):
         any(v.section == 'construction' for v in exits.visits) else 0
 
     con = 0
-    for name, (bx, by, bz) in blocks_before.items():
-        if not name.startswith('work_block') or bz < -0.5:
+    for name, pose in blocks_before.items():
+        if not name.startswith('work_block'):
+            continue
+        if pose is None:
+            notes.append(f'{name}: поза из Gazebo не получена, блок не оценён')
+            continue
+        bx, by, bz = pose
+        if bz < -0.5:
             continue  # блок убран с трассы
         moved = blocks_after.get(name) is None or \
             math.dist(blocks_after[name][:2], (bx, by)) > 0.002
