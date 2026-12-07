@@ -168,7 +168,8 @@ class MissionNode(Node):
         if self.standing:
             self.gyro_bias += 0.02 * (w - self.gyro_bias)
         if self.imu_stamp is not None and 0.0 < t - self.imu_stamp < 0.5:
-            yaw = self.obs.gyro_yaw or 0.0
+            # интеграл начинается с курса одометрии, чтобы оба курса были в одной системе
+            yaw = self.obs.gyro_yaw if self.obs.gyro_yaw is not None else self.obs.yaw
             self.obs.gyro_yaw = yaw + (w - self.gyro_bias) * (t - self.imu_stamp)
         self.imu_stamp = t
 

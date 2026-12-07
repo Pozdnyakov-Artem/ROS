@@ -38,6 +38,9 @@ class ParkingConfig:
     # начало станции: край клеток слева на таком расстоянии и почти параллелен курсу
     edge_distance: tuple = (0.25, 0.6)
     edge_angle: float = 0.26
+    # столько кадров подряд для начала станции и для решения о клетке
+    start_frames: int = 3
+    decide_frames: int = 3
     # короб занятой клетки: размер вдоль ряда и поперёк, глубина центра от края клеток
     marker_size: tuple = (0.12, 0.18)
     marker_depth: float = 0.37
@@ -58,11 +61,11 @@ class ParkingConfig:
     # середина полосы ближе центра короба на столько: туда выезжать из клетки
     lane_depth: float = 0.81
     # движение
-    drive_speed: float = 0.15
+    drive_speed: float = 0.22
     min_speed: float = 0.03
-    turn_rate: float = 0.9
+    turn_rate: float = 1.2
     min_turn: float = 0.2
-    k_distance: float = 1.2
+    k_distance: float = 1.5
     k_heading: float = 2.0
     k_lateral: float = 2.0
     position_tolerance: float = 0.01
@@ -90,7 +93,9 @@ class ParkingConfig:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1')
         if self.min_speed > self.drive_speed or self.drive_speed > 0.25:
             raise ValueError('скорость заезда в (min_speed, 0.25]: назад адаптер даёт до 0.25')
-        if self.edge_rows < 3 or self.marker_points < 1 or self.probe_min_samples < 1:
+        counts = (self.marker_points, self.probe_min_samples, self.start_frames,
+                  self.decide_frames)
+        if self.edge_rows < 3 or min(counts) < 1:
             raise ValueError('слишком мало строк или точек')
 
 
@@ -215,8 +220,10 @@ def find_marker(points, viewpoint, cfg, depth_range, along_range=(-0.8, 1.8)):
     for group in clusters(sel):
         if len(group) < cfg.marker_points:
             break
+        # видимые грани короба: не длиннее его сторон и хотя бы одна не короче 6 см
         span = group.max(axis=0) - group.min(axis=0)
-        if span[0] <= cfg.marker_size[0] + 0.1 and span[1] <= cfg.marker_size[1] + 0.1:
+        if span[0] <= cfg.marker_size[0] + 0.05 and span[1] <= cfg.marker_size[1] + 0.05 \
+                and span.max() >= 0.06:
             return box_center(group, viewpoint, cfg.marker_size)
     return None
 
@@ -237,11 +244,6 @@ def probe_blue(mask, marker, edge, step, cfg):
     return float(hit[inside].mean())
 
 
-def course(obs):
-    """Курс для манёвров: по гироскопу, если есть (одометрия занижает развороты на месте)."""
-    return obs.gyro_yaw if obs.gyro_yaw is not None else obs.yaw
-
-
 def default_log(text):
     print(f'[parking] {text}', flush=True)
 
@@ -256,7 +258,6 @@ class Parking(Station):
         self.cfg = cfg
         self.log = log
         self.phase = None
-        self.edge = None
         self.start_path = 0.0
         self.row_yaws = []
         # система ряда: x вдоль ряда по ходу, y вглубь клеток; поза робота в ней (счисление:
@@ -270,29 +271,44 @@ class Parking(Station):
         self.hold_since = None
         self.mask = None
         self.last_edge = None
+        self.start_count = 0
+        self.votes = []
+        # курс гироскопа минус курс одометрии: если гироскоп пропадёт, курс не скачет
+        self.shift = 0.0
 
     def look(self, obs):
         if obs.image is None:
             return None
         self.mask = blue_mask(obs.image, self.cfg)
-        self.edge = near_edge(self.mask, self.cfg)
-        return self.edge
+        return near_edge(self.mask, self.cfg)
+
+    def course(self, obs):
+        """Курс для манёвров: по гироскопу (одометрия занижает развороты на месте)."""
+        if obs.gyro_yaw is None:
+            return obs.yaw + self.shift
+        self.shift = obs.gyro_yaw - obs.yaw
+        return obs.gyro_yaw
 
     def should_start(self, obs):
         edge = self.look(obs)
         lo, hi = self.cfg.edge_distance
         if edge is None or not lo <= edge.distance <= hi or abs(edge.angle) > self.cfg.edge_angle:
+            self.start_count = 0
+            return False
+        self.start_count += 1
+        if self.start_count < self.cfg.start_frames:
             return False
         self.phase = FIND
         self.start_path = obs.path
-        self.row_yaws = [course(obs) + edge.angle]
+        self.row_yaws = [self.course(obs) + edge.angle]
         self.last_edge = edge
+        self.votes = []
         self.log(f'ряд клеток слева: {edge.distance:.2f} м, угол {math.degrees(edge.angle):.1f}')
         return True
 
     def pose(self, obs):
         """Обновлённая поза робота в системе ряда (x, y, курс)."""
-        yaw = wrap(course(obs) - self.row_yaw)
+        yaw = wrap(self.course(obs) - self.row_yaw)
         if self.odom is not None:
             # путь со знаком — вдоль курса самой одометрии, направление — по новому курсу
             dx, dy = obs.x - self.odom[0], obs.y - self.odom[1]
@@ -319,7 +335,7 @@ class Parking(Station):
             return None
         edge = self.look(obs)
         if edge is not None:
-            self.row_yaws.append(course(obs) + edge.angle)
+            self.row_yaws.append(self.course(obs) + edge.angle)
             self.last_edge = edge
         edge = self.last_edge
         if edge is None or self.mask is None:
@@ -330,18 +346,27 @@ class Parking(Station):
         depth = edge.distance + self.cfg.marker_depth
         tol = self.cfg.marker_tolerance
         center = find_marker(pts, view, self.cfg, (depth - tol, depth + tol))
-        if center is None or center[0] > self.cfg.decide_ahead:
-            return self.lane(obs)
-        marker = rotate([center], edge.angle)[0]
-        share = probe_blue(self.mask, marker, edge, +1, self.cfg)
+        share = None
+        if center is not None and center[0] <= self.cfg.decide_ahead:
+            marker = rotate([center], edge.angle)[0]
+            share = probe_blue(self.mask, marker, edge, +1, self.cfg)
         if share is None or self.cfg.blue_no < share < self.cfg.blue_yes:
+            self.votes = []
             return self.lane(obs)
-        # синий через клетку впереди -> короб в первой (левой) клетке, свободна следующая
-        self.side = 1 if share >= self.cfg.blue_yes else -1
+        # синий через клетку впереди -> короб в первой (левой) клетке, свободна следующая;
+        # решение — только если несколько кадров подряд согласны
+        side = 1 if share >= self.cfg.blue_yes else -1
+        if self.votes and (self.votes[-1][0] != side
+                           or np.hypot(*(self.votes[-1][1] - center)) > 0.05):
+            self.votes = []
+        self.votes.append((side, center))
+        if len(self.votes) < self.cfg.decide_frames:
+            return self.lane(obs)
+        self.side = side
         self.row_yaw = math.atan2(np.mean(np.sin(self.row_yaws[-10:])),
                                   np.mean(np.cos(self.row_yaws[-10:])))
         self.x = self.y = 0.0
-        self.yaw = wrap(course(obs) - self.row_yaw)
+        self.yaw = wrap(self.course(obs) - self.row_yaw)
         self.odom = (obs.x, obs.y)
         self.marker = rotate([marker], self.yaw)[0]
         self.marker_count = 1

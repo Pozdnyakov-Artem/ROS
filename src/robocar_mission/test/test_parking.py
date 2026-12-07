@@ -44,7 +44,7 @@ def to_world(pose, fwd, left):
 
 
 def render(pose):
-    """Кадр камеры с плоским полом: синие клетки (без линий разметки) и серое остальное."""
+    """Кадр камеры с плоским полом: синие клетки с разделительной линией, остальное серое."""
     wx, wy = to_world(pose, *GROUND)
     blue = (wx > CELLS[0]) & (wx < CELLS[1]) & (wy > CELLS[2]) & (wy < CELLS[3])
     blue &= ~((wx > DIVIDER[0]) & (wx < DIVIDER[1]))
@@ -180,7 +180,26 @@ def test_near_edge_of_cells(pose):
 def test_start_only_on_parking_straight(pose, expected):
     station = parking.Parking(CFG, log=lambda text: None)
     obs = mission.Observation(now=0.0, image=render(pose))
-    assert station.should_start(obs) is expected
+    results = [station.should_start(obs) for _ in range(CFG.start_frames)]
+    assert results == [False] * (CFG.start_frames - 1) + [expected]
+
+
+def started_station(pose):
+    station = parking.Parking(CFG, log=lambda text: None)
+    image = render(pose)
+    for _ in range(CFG.start_frames):
+        started = station.should_start(mission.Observation(now=0.0, image=image))
+    assert started
+    return station
+
+
+def test_single_spurious_frame_does_not_start():
+    station = parking.Parking(CFG, log=lambda text: None)
+    good = mission.Observation(now=0.0, image=render((-1.8, LANE_Y, 0.0)))
+    bad = mission.Observation(now=0.0, image=render((-2.12, 1.1, -math.pi / 2)))
+    for obs in (good, good, bad, good, good):
+        assert not station.should_start(obs)
+    assert station.should_start(good)
 
 
 def test_box_center_from_visible_faces():
@@ -248,9 +267,8 @@ def test_parks_in_free_cell_and_returns_to_lane(occupied, start, gyro):
 
 
 def test_gives_up_without_marker():
-    station = parking.Parking(CFG, log=lambda text: None)
     pose = (-1.8, LANE_Y, 0.0)
-    assert station.should_start(mission.Observation(now=0.0, image=render(pose)))
+    station = started_station(pose)
     obs = mission.Observation(now=0.1, image=render(pose), lane_linear=0.09, lane_angular=0.1,
                               scan_xy=np.zeros((0, 2)), path=0.5)
     assert station.step(obs) == (0.09, 0.1)
@@ -267,3 +285,26 @@ def test_hold_waits_for_full_stop():
     assert station.phase == parking.HOLD
     station.step(mission.Observation(now=3.0, speed=0.0))
     assert station.phase == parking.EXIT
+
+
+def test_decision_needs_consistent_frames():
+    pose = (-1.45, LANE_Y, 0.0)
+    station = started_station(pose)
+    image = render(pose)
+
+    def obs(occupied):
+        return mission.Observation(now=0.0, image=image, scan_xy=scan(pose, occupied),
+                                   lane_linear=0.09, gyro_yaw=0.0)
+    # короб «прыгнул» между клетками на одном кадре — решения нет, счёт заново
+    for occupied in ('left', 'left', 'right', 'right'):
+        assert station.step(obs(occupied)) == (0.09, 0.0)
+        assert station.phase == parking.FIND
+    station.step(obs('right'))
+    assert station.phase == parking.APPROACH and station.side == -1
+
+
+def test_course_stays_continuous_when_gyro_drops():
+    station = parking.Parking(CFG, log=lambda text: None)
+    assert station.course(mission.Observation(now=0.0, yaw=1.0, gyro_yaw=1.3)) == 1.3
+    # гироскоп пропал: курс одометрии со сдвигом, без скачка
+    assert station.course(mission.Observation(now=0.1, yaw=1.1)) == pytest.approx(1.4)

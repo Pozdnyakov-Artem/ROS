@@ -74,6 +74,9 @@ mission:
     # начало станции: край клеток в 0.25..0.6 м слева и не круче 15 градусов к курсу
     parking.edge_distance: [0.25, 0.6]
     parking.edge_angle: 0.26
+    # столько кадров подряд для начала станции и для решения о клетке
+    parking.start_frames: 3
+    parking.decide_frames: 3
     # короб 0.120 x 0.180 в центре занятой клетки, его центр на 0.37 м глубже края клеток
     parking.marker_size: [0.12, 0.18]
     parking.marker_depth: 0.37
@@ -90,11 +93,11 @@ mission:
     # стоянка: base_link на 0.04 глубже центра короба, корпус по центру клетки
     parking.park_offset: 0.04
     parking.lane_depth: 0.81
-    parking.drive_speed: 0.15
+    parking.drive_speed: 0.22
     parking.min_speed: 0.03
-    parking.turn_rate: 0.9
+    parking.turn_rate: 1.2
     parking.min_turn: 0.2
-    parking.k_distance: 1.2
+    parking.k_distance: 1.5
     parking.k_heading: 2.0
     parking.k_lateral: 2.0
     parking.position_tolerance: 0.01
