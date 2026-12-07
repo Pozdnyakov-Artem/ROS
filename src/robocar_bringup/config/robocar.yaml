@@ -57,6 +57,25 @@ mission:
     light_red_hue: [0, 8, 170, 179]
     light_yellow_hue: [18, 35]
     light_green_hue: [55, 82]
+    # стройка (станция CONSTRUCTION): змейка между тремя блоками по лидару
+    construction:
+      # блоки по регламенту: шаг вдоль полосы, смещение центра от оси, размеры
+      block_spacing: 0.49
+      block_offset: 0.188
+      block_length: 0.085
+      block_width: 0.18
+      # ось колёс проходит блок в amplitude от оси полосы: зазор корпуса около 7 см,
+      # до порога защитного останова в коридоре остаётся около 10 см
+      amplitude: 0.15
+      phase: -0.01
+      entry_length: 0.40
+      exit_hold: 0.08
+      exit_length: 0.28
+      speed: 0.10
+      max_angular: 1.0
+      # включение, когда до первого блока по оси полосы осталось от 0.25 до 0.70 м
+      start_distance: 0.70
+      min_start_distance: 0.25
 
 safety_gate:
   ros__parameters:
