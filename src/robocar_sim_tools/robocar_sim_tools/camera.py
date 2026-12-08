@@ -52,6 +52,7 @@ class Palette:
         real_hsv = real_hsv or {}
         self.bits = bits
         self.cells = 1 << bits
+        self.tolerance = tolerance
         names = list(SIM_COLORS)
         sim = np.array([SIM_COLORS[name] for name in names], np.float32)
         delta = np.zeros_like(sim)
@@ -65,15 +66,25 @@ class Palette:
             self.real_bgr[name] = hsv_to_bgr(hsv)
             delta[i] = self.real_bgr[name] - sim[i]
         on_floor = np.array([name in FLOOR for name in names], np.float32)
+        # Выше горизонта работает таблица со всеми цветами. Ниже горизонта неба нет: там
+        # таблица без него, иначе дальний асфальт (он светлее ближнего и по цвету лежит
+        # между асфальтом и небом) перекрашивался бы в синюю стену.
+        self.shift, self.floor = self.table(names, sim, delta, on_floor, EDGES)
+        ground = [edge for edge in EDGES if 'sky' not in edge]
+        self.ground_shift, self.ground_floor = self.table(names, sim, delta, on_floor, ground)
 
-        step = 256 >> bits
+    def table(self, names, sim, delta, on_floor, edges):
+        """Сдвиг цвета и доля пола для каждой ячейки куба по заданным парам соседей."""
+        step = 256 >> self.bits
         levels = np.arange(self.cells, dtype=np.float32) * step + (step - 1) / 2
         grid = np.stack(np.meshgrid(levels, levels, levels, indexing='ij'), -1).reshape(-1, 3)
         best = np.full(len(grid), np.inf, np.float32)
         shift = np.zeros_like(grid)
         weight = np.zeros(len(grid), np.float32)
-        for first, second in EDGES:
+        used = set()
+        for first, second in edges:
             i, j = names.index(first), names.index(second)
+            used.update((i, j))
             axis = sim[j] - sim[i]
             t = np.clip(((grid - sim[i]) * axis).sum(axis=1) / (axis * axis).sum(), 0.0, 1.0)
             distance = np.linalg.norm(grid - sim[i] - t[:, None] * axis, axis=1)
@@ -83,12 +94,11 @@ class Palette:
             weight[closer] = ((1 - t) * on_floor[i] + t * on_floor[j])[:, 0]
             best[closer] = distance[closer]
         # ячейка с самим цветом симулятора получает его сдвиг без примеси соседей
-        for i in range(len(names)):
+        for i in sorted(used):
             own = np.abs(grid - sim[i]).max(axis=1) <= step / 2
             shift[own], weight[own], best[own] = delta[i], on_floor[i], 0.0
-        fade = np.clip(2.0 - best / tolerance, 0.0, 1.0)
-        self.shift = np.rint(shift * fade[:, None]).astype(np.int16)
-        self.floor = weight * fade
+        fade = np.clip(2.0 - best / self.tolerance, 0.0, 1.0)
+        return np.rint(shift * fade[:, None]).astype(np.int16), weight * fade
 
     def index(self, image):
         """Номер ячейки куба для каждого пикселя BGR."""
@@ -96,15 +106,20 @@ class Palette:
         b, g, r = (image[..., k].astype(np.int32) >> cut for k in range(3))
         return (b << (2 * self.bits)) | (g << self.bits) | r
 
-    def recolor(self, image, index=None):
-        """Перекрасить кадр BGR."""
+    def recolor(self, image, index=None, ground=None):
+        """Перекрасить кадр BGR; ground — маска пикселей ниже горизонта."""
         index = self.index(image) if index is None else index
-        return np.clip(image.astype(np.int16) + self.shift[index], 0, 255).astype(np.uint8)
+        shift = self.shift[index]
+        if ground is not None:
+            shift = np.where(ground[..., None], self.ground_shift[index], shift)
+        return np.clip(image.astype(np.int16) + shift, 0, 255).astype(np.uint8)
 
-    def floor_weight(self, image, index=None):
+    def floor_weight(self, image, index=None, ground=None):
         """Доля «пола» в пикселе, 0..1: по цвету кадра симулятора."""
         index = self.index(image) if index is None else index
-        return self.floor[index]
+        if ground is None:
+            return self.floor[index]
+        return np.where(ground, self.ground_floor[index], 0.0)
 
 
 def tone_table(brightness=1.0, contrast=1.0, gamma=1.0, white_balance=(1.0, 1.0, 1.0)):
@@ -166,16 +181,19 @@ class CameraPipeline:
         """Поза (x, y, z, roll, pitch, yaw) в мире; без неё блики и складки не рисуются."""
         cfg = self.cfg
         out = image
-        index = None
-        if self.recolor or (self.maps is not None and pose is not None):
+        height, width = image.shape[:2]
+        camera = self.camera(width, height)
+        draw = self.maps is not None and pose is not None
+        if self.recolor or draw:
             index = self.palette.index(image)
+            # без позы горизонт считается по ровному полу
+            ground = floor.below_horizon(pose or (0.0,) * 6, camera)
         if self.recolor:
-            out = self.palette.recolor(image, index)
-        if self.maps is not None and pose is not None:
-            height, width = image.shape[:2]
-            glare, shade, top = self.maps.render(pose, self.camera(width, height))
+            out = self.palette.recolor(image, index, ground)
+        if draw:
+            glare, shade, top = self.maps.render(pose, camera)
             if top < height:
-                on_floor = self.palette.floor_weight(image[top:], index[top:])
+                on_floor = self.palette.floor_weight(image[top:], index[top:], ground[top:])
                 work = out[top:].astype(np.float32)
                 if cfg.shade > 0:
                     work *= (1.0 + cfg.shade * on_floor * shade[top:])[..., None]

@@ -1,12 +1,12 @@
-# настоящая трасса в солнечный день: кадр светлее, холодный свет из окон, сильные блики
+# настоящая трасса в солнечный день: кадр светлее, холодный свет из окон
 disturb:
   ros__parameters:
     seed: 3
     palette: true
-    brightness: 1.25
+    brightness: 1.2
     gamma: 0.9
     white_balance: [0.94, 1.0, 1.06]
-    glare_strength: 0.6
+    glare_strength: 0.3
     shade: 0.15
     noise: 3.0
     blur: 0.6

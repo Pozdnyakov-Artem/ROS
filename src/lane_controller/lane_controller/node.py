@@ -43,6 +43,8 @@ class LaneController(Node):
         self.last_stamp = None
         self.last_clock = None
         self.last_status = ''
+        # направление цели прошлого кадра: подсказка детектору при выборе ленты
+        self.hint = None
         self.wall_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.watchdog = self.create_timer(0.05, self.on_watchdog, clock=self.wall_clock)
         self.add_on_set_parameters_callback(self.validate_update)
@@ -120,6 +122,7 @@ class LaneController(Node):
     def stop(self, reason):
         self.pid.reset()
         self.planner.reset()
+        self.hint = None
         self.publish(reason)
 
     def on_watchdog(self):
@@ -143,7 +146,7 @@ class LaneController(Node):
         self.last_received = received
         try:
             image = to_bgr(message)
-            result = detect(image, self.detector)
+            result = detect(image, self.detector, self.hint)
         except (cv2.error, ValueError, TypeError) as exc:
             self.get_logger().warning(f'Invalid camera frame: {exc}', throttle_duration_sec=2.0)
             self.stop('invalid image')
@@ -158,6 +161,7 @@ class LaneController(Node):
                 self.publish('lane lost, holding last command', None, *held)
                 label = f'HOLD  v={held[0]:.2f}  w={held[1]:+.3f} rad/s'
         else:
+            self.hint = result.angle
             angular = self.pid.update(result.error, stamp)
             linear = self.planner.update(result.error, result.ahead, angular, stamp)
             code = {'pair': 0.0, 'right': -1.0, 'left': 1.0}[result.mode]

@@ -101,8 +101,8 @@ def generate_launch_description():
         # r6accel — скорости симулятора с разгоном r6 (0.25 м/с^2, 0.75 рад/с^2)
         DeclareLaunchArgument('runtime_limits', default_value='r6',
                               choices=['r6', 'sim', 'r6accel']),
-        # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, glare,
-        # sensors — профиль узла disturb, контур слушает /disturbed/...
+        # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, real_blind,
+        # glare, sensors — профиль узла disturb, контур слушает /disturbed/...
         DeclareLaunchArgument('disturb', default_value='off'),
     ]
     try:
