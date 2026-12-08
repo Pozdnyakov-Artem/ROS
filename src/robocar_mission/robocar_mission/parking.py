@@ -257,9 +257,10 @@ def near_edge(mask, cfg):
     left = np.arange(cfg.edge_left[0], cfg.edge_left[1], 0.01)
     grid_f, grid_l = np.meshgrid(fwd, left, indexing='ij')
     hit, _ = sample(mask, grid_f, grid_l, cfg)
-    # край — начало первой серии из трёх синих точек на строке
+    # край — начало первой серии из трёх синих точек на строке; перед ним пол не синий:
+    # строки, синие с самого начала (у горизонта синева отражённых стен), не в счёт
     run = hit[:, :-2] & hit[:, 1:-1] & hit[:, 2:]
-    found = run.any(axis=1)
+    found = run.any(axis=1) & (np.argmax(run, axis=1) >= 3)
     if found.sum() < cfg.edge_rows:
         return None
     f = fwd[found]

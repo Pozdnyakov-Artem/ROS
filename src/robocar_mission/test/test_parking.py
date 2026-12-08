@@ -68,6 +68,8 @@ class Scene:
     glare: tuple = ()
     # короб в кадре: (занятая клетка, цвет BGR) или None
     marker: tuple = None
+    # асфальт дальше стольких метров вперёд синий, как отражение синих стен у горизонта
+    far_blue: float = None
 
 
 SIM = Scene()
@@ -107,6 +109,9 @@ def render(pose, scene=SIM):
     wx, wy = to_world(pose, *GROUND)
     image = np.empty(wx.shape + (3,), np.uint8)
     image[:] = scene.asphalt
+    if scene.far_blue is not None:
+        with np.errstate(invalid='ignore'):
+            image[GROUND[0] >= scene.far_blue] = scene.blue
     island = inside_box(wx, wy, ISLAND) & ~inside_box(wx, wy, (CELLS[0], CELLS[1], 0.3, CELLS[2]))
     image[island] = scene.island
     for tape in YELLOW_TAPES:
@@ -460,6 +465,14 @@ def test_glare_does_not_hide_the_island(pose):
     glare = ((0.7, 0.35, 0.3, 0.06, 120), (1.0, 0.3, 0.2, 0.05, 100))
     for scene in (SIM, REAL):
         assert not starts(pose, replace(scene, glare=glare))
+
+
+@pytest.mark.parametrize('scene', [SIM, REAL])
+def test_blue_far_floor_does_not_hide_the_edge(scene):
+    # асфальт дальше 1 м синеет (отражение стен): такие строки синие с самого начала и в край
+    # не идут, край ищется по ближним
+    assert starts((-1.8, LANE_Y, 0.0), replace(scene, far_blue=1.0))
+    assert not starts((-0.2, 1.72, math.pi), replace(scene, far_blue=1.0))
 
 
 @pytest.mark.parametrize('occupied', ['left', 'right'])
