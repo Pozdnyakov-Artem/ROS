@@ -15,6 +15,15 @@ def hue_in(h, ranges):
     return mask
 
 
+def checker_points(image, cfg):
+    """Точки сетки поиска клеток, которые детектор финиша считает белыми."""
+    grid = finish.checker_grid(image.shape, cfg)
+    white = finish.checker_white(image, cfg, grid)
+    mask = np.zeros(image.shape[:2], bool)
+    mask[grid[1][white], grid[2][white]] = True
+    return cv2.dilate(mask.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+
 def masks(image, cfg):
     """Маски порогов стека: имя -> bool-массив размера кадра."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
@@ -31,7 +40,7 @@ def masks(image, cfg):
         'island_floor': parking.light_mask(image, cfg['parking']) > 0,
         'stop_line': gate.white_mask(image, cfg['gate']),
         'boom_red': gate.red_mask(image, cfg['gate']),
-        'checker_white': finish.white_mask(image, cfg['finish']),
+        'checker_white': checker_points(image, cfg['finish']),
         'finish_zone': cv2.inRange(hsv, np.array(cfg['finish'].zone_lower, np.uint8),
                                    np.array(cfg['finish'].zone_upper, np.uint8)) > 0,
     }
@@ -46,7 +55,7 @@ PANELS = (
                                     ('parking_blue', (255, 120, 0))), None),
     ('gate: white line, red boom', (('stop_line', (255, 255, 255)), ('boom_red', (0, 0, 255))),
      None),
-    ('finish: zone, checker white', (('finish_zone', (0, 200, 0)),
+    ('finish: zone, checker grid white', (('finish_zone', (0, 200, 0)),
                                      ('checker_white', (255, 0, 255))), None),
 )
 

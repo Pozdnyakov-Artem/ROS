@@ -30,7 +30,8 @@ AVOID = {
     'island_floor': ('asphalt', 'parking_blue', 'finish_zone', 'lane_yellow'),
     'parking_blue': ('asphalt', 'island_floor', 'lane_white'),
     'finish_zone': ('asphalt', 'brake_zone', 'island_floor', 'lane_yellow', 'parking_blue'),
-    'boom_red': ('asphalt', 'brake_zone', 'lane_yellow'),
+    # красное на стене, одежде, оранжевые блоки стройки — разметить как background
+    'boom_red': ('asphalt', 'brake_zone', 'lane_yellow', 'background'),
 }
 # о чём только предупредить: блики белые, на стенах тоже бывает синее и красное, светлый пол
 # острова почти такой же яркий, как белая лента
@@ -40,6 +41,9 @@ KIND = {'lane_yellow': 'box', 'parking_blue': 'box', 'finish_zone': 'box',
         'lane_white': 'white', 'stop_line': 'white', 'checker_white': 'white',
         'island_floor': 'white', 'boom_red': 'red'}
 LAMPS = ('light_red', 'light_yellow', 'light_green')
+UNIFORM = ('asphalt', 'brake_zone')
+# тон светодиода на камере уходит с балансом белого: запас шире, чем у краски
+LAMP_HUE_MARGIN = 8
 
 
 def pct(values, q):
@@ -205,10 +209,10 @@ def fit_lamps(frames, boxes, old, camera):
             continue
         key = name.split('_')[1] + '_hue'
         if name == 'light_red':
-            params[key] = red_range(colored[:, 0], MARGIN['h'])
+            params[key] = red_range(colored[:, 0], LAMP_HUE_MARGIN)
         else:
-            params[key] = [clip(pct(colored[:, 0], 2) - MARGIN['h'], 0, 179),
-                           clip(pct(colored[:, 0], 98) + MARGIN['h'], 0, 179)]
+            params[key] = [clip(pct(colored[:, 0], 2) - LAMP_HUE_MARGIN, 0, 179),
+                           clip(pct(colored[:, 0], 98) + LAMP_HUE_MARGIN, 0, 179)]
         info[name] = f'{len(lit[name])} рамок, цветных {len(colored)} из {len(px)} пикселей'
     params['min_area'] = round(max(3.0, 0.3 * min(areas)), 1)
     params['max_area'] = round(max(4.0 * max(areas), 3 * params['min_area']), 1)
@@ -253,14 +257,21 @@ def collect(frames, boxes):
         for name, rects in classes.items():
             for rect in rects:
                 px = labels_module.pixels(hsv, [rect])
-                if name in KIND and name != 'boom_red':
-                    px, kept = trim(px)
-                else:
-                    kept = 1.0
-                parts[name].append(px)
+                # однородные поверхности — без выбросов; лампы, блики и фон как есть
+                px, kept = trim(px) if name in KIND or name in UNIFORM else (px, 1.0)
                 med = np.median(px, axis=0).astype(int).tolist() if len(px) else None
                 info.append({'frame': frame, 'class': name, 'rect': rect, 'median': med,
-                             'kept': kept})
+                             'kept': kept, 'pixels': px, 'odd': False})
+    for name in parts:
+        mine = [b for b in info if b['class'] == name and b['median'] is not None]
+        center = np.median([b['median'] for b in mine], axis=0) if mine else None
+        for b in mine:
+            d = np.abs(np.array(b['median']) - center)
+            d[0] = min(d[0], 180 - d[0])
+            b['odd'] = bool(d[0] > 10 or d[1] > 50 or d[2] > 60)
+            # при трёх рамках и больше непохожая рамка не учитывается
+            if not (b['odd'] and len(mine) >= 3):
+                parts[name].append(b['pixels'])
     samples = {name: np.concatenate(p) if p else np.zeros((0, 3), np.uint8)
                for name, p in parts.items()}
     return samples, info
@@ -269,25 +280,19 @@ def collect(frames, boxes):
 def odd_boxes(info):
     """Рамки, сильно непохожие на остальные рамки своего класса, и неоднородные рамки."""
     notes = []
-    for name in labels_module.CLASSES:
-        mine = [b for b in info if b['class'] == name and b['median'] is not None]
-        if len(mine) < 2:
-            continue
-        center = np.median([b['median'] for b in mine], axis=0)
-        for b in mine:
-            d = np.abs(np.array(b['median']) - center)
-            d[0] = min(d[0], 180 - d[0])
-            if d[0] > 10 or d[1] > 50 or d[2] > 60:
-                notes.append(f'{name}: рамка {b["rect"]} на {b["frame"]} — HSV {b["median"]}, '
-                             f'у класса {center.astype(int).tolist()}: та ли это поверхность?')
     for b in info:
+        if b['odd']:
+            mine = [x for x in info if x['class'] == b['class'] and x['median'] is not None]
+            used = 'не учтена' if len(mine) >= 3 else 'учтена (рамок меньше трёх)'
+            notes.append(f'{b["class"]}: рамка {b["rect"]} на {b["frame"]} — HSV {b["median"]}, '
+                         f'не похожа на остальные рамки класса, {used}: та ли это поверхность?')
         if b['kept'] < 0.6:
             notes.append(f'{b["class"]}: рамка {b["rect"]} на {b["frame"]} неоднородная, '
                          f'в расчёт пошло {b["kept"] * 100:.0f}% пикселей')
     return notes
 
 
-def params_from(fits, lamps, old):
+def params_from(fits, lamps, old, contrast=None):
     """Значения параметров стека: {(узел, группа или ''), {имя: значение}}."""
     out = {}
 
@@ -325,10 +330,14 @@ def params_from(fits, lamps, old):
         put('mission', 'gate', 'red_min_saturation', t['threshold']['min_s'])
         put('mission', 'gate', 'red_min_value', t['threshold']['min_v'])
     # белые клетки финиша: своя разметка, иначе как у стоп-линии или ленты
+    # клетки сравниваются со своей строкой, поэтому нижний порог яркости — с большим запасом
+    # на более тёмный свет
     t = fits.get('checker_white') or fits.get('stop_line') or fits.get('lane_white')
     if t:
-        put('mission', 'finish', 'white_min_value', t['threshold']['min_v'])
+        put('mission', 'finish', 'white_min_value', clip(0.6 * t['threshold']['min_v'], 60, 200))
         put('mission', 'finish', 'white_max_saturation', t['threshold']['max_s'])
+    if contrast is not None:
+        put('mission', 'finish', 'min_contrast', contrast)
     t = fits.get('finish_zone')
     if t:
         put('mission', 'finish', 'zone_lower', t['threshold']['lower'])
@@ -427,7 +436,12 @@ def run(labels_path, out, configs=(stack.DEFAULT_CONFIG,), frames_dir=None, prev
     samples, info = collect(frames, boxes)
     fits = {name: fit_class(name, samples) for name in KIND if len(samples[name])}
     lamps, lamp_info = fit_lamps(frames, boxes, cfg['light'], cfg['finish'])
-    values = params_from(fits, lamps, cfg)
+    # порог контраста строки с клетками — треть разницы яркости белых клеток и асфальта
+    contrast = None
+    if len(samples['checker_white']) and len(samples['asphalt']):
+        contrast = clip(0.3 * (pct(samples['checker_white'][:, 2], 10)
+                               - pct(samples['asphalt'][:, 2], 90)), 20, 100)
+    values = params_from(fits, lamps, cfg, contrast)
     new = new_configs(cfg, values)
     os.makedirs(out, exist_ok=True)
     text = fragment(values, cfg, labels_path, len(frames))

@@ -198,6 +198,8 @@ mission:
       checker_angles: 5
       min_transitions: 4
       white_fraction: [0.2, 0.8]
+      # клетки 5.3 см поперёк (внутренние отрезки строки) и 3.6 см вдоль хода
+      square_width: [0.03, 0.08]
       square_length: [0.02, 0.08]
       min_anticorrelation: 0.5
       checker_frames: 2

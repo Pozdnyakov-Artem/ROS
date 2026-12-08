@@ -32,8 +32,11 @@ class FinishConfig:
     # строка клеток: столько смен белое/тёмное поперёк и доля белого в этих пределах
     min_transitions: int = 4
     white_fraction: tuple = (0.2, 0.8)
+    # клетки поперёк дороги шириной square_width (м): внутренние отрезки строки (кроме крайних,
+    # обрезанных краем просмотра) все такой ширины — блики, складки и надписи так не выглядят
+    square_width: tuple = (0.03, 0.08)
     # второй ряд клеток через square_length (м) — тот же узор наоборот (корреляция строк
-    # не больше -min_anticorrelation); продольные полосы и надписи так не выглядят
+    # не больше -min_anticorrelation)
     square_length: tuple = (0.02, 0.08)
     min_anticorrelation: float = 0.5
     checker_frames: int = 2
@@ -70,9 +73,10 @@ class FinishConfig:
             raise ValueError('zone_fraction вне (0, 1] или число кадров < 1')
         if not 0 < self.checker_near < self.checker_far or self.checker_half_width <= 0:
             raise ValueError('нужно 0 < checker_near < checker_far, checker_half_width > 0')
-        if not 0 < self.square_length[0] < self.square_length[1] \
+        if not 0 < self.square_width[0] < self.square_width[1] \
+                or not 0 < self.square_length[0] < self.square_length[1] \
                 or not 0 <= self.white_fraction[0] < self.white_fraction[1] <= 1:
-            raise ValueError('square_length и white_fraction — возрастающие пары')
+            raise ValueError('square_width, square_length и white_fraction — возрастающие пары')
         if self.checker_angles < 1 or self.min_transitions < 2 \
                 or not 0 < self.min_anticorrelation <= 1:
             raise ValueError('checker_angles >= 1, min_transitions >= 2, '
@@ -96,7 +100,10 @@ def zone_fraction(image, cfg):
     return float(np.count_nonzero(mask)) / mask.size
 
 
-def checker_grid(shape, cfg, step=0.005, lateral_step=0.01):
+LATERAL_STEP = 0.01
+
+
+def checker_grid(shape, cfg, step=0.005, lateral_step=LATERAL_STEP):
     """Пиксели точек пола для поиска клеток: дальности и (строки, столбцы, видимость)."""
     # массивы (наклон, дальность, поперёк); строка с наклоном a идёт по линии
     # вперёд = d + поперёк * tan(a)
@@ -137,6 +144,15 @@ def checker_white(image, cfg, grid):
         & (v >= cfg.white_min_value) & (s <= cfg.white_max_saturation)
 
 
+def even_runs(white, seen, cfg):
+    """Внутренние отрезки строки (светлые и тёмные) — все шириной с клетку, их не меньше трёх."""
+    values = white[seen].astype(np.int8)
+    edges = np.flatnonzero(np.diff(values)) + 1
+    widths = np.diff(edges) * LATERAL_STEP
+    return len(widths) >= 3 and bool(np.all((widths >= cfg.square_width[0] - 1e-9)
+                                             & (widths <= cfg.square_width[1] + 1e-9)))
+
+
 def checker_distance(image, cfg, grid=None):
     """Дальность от камеры до ближнего края клетчатой полосы по полу, м, или None."""
     grid = grid if grid is not None else checker_grid(image.shape, cfg)
@@ -152,6 +168,8 @@ def checker_distance(image, cfg, grid=None):
     share = white.sum(axis=2) / np.maximum(count, 1)
     rows_ok = (count >= 0.7 * seen.shape[2]) & (flips >= cfg.min_transitions) \
         & (share >= cfg.white_fraction[0]) & (share <= cfg.white_fraction[1])
+    for k, i in zip(*np.nonzero(rows_ok)):
+        rows_ok[k, i] = even_runs(white[k, i], seen[k, i], cfg)
     sign = np.where(seen, np.where(white, 1.0, -1.0), 0.0)
     best = None
     for k in range(white.shape[0]):
