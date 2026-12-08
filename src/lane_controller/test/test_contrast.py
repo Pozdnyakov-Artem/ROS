@@ -196,25 +196,19 @@ def test_short_mark_does_not_steal_the_single_line():
     assert len(marked.pairs) == len(alone.pairs)
 
 
-def test_hint_keeps_the_tape_when_a_glare_stripe_looks_like_one():
+def test_aim_far_from_the_previous_frame_is_a_lost_lane():
+    image = view(lane(floor()))
+    # подсказка не мешает, когда цель рядом с прошлой, и не нужна, когда полосы нет
+    assert detect(image, CFG, hint=0.3).mode == 'pair'
+    assert detect(view(floor()), CFG, hint=0.1).error is None
+    # цель в стороне от прошлой больше чем на hint_jump — полоса потеряна
+    assert detect(image, CFG, hint=0.6).error is None
+    assert detect(image, replace(CFG, hint_jump=1.0), hint=0.6).mode == 'pair'
     ground = floor()
     tape(ground, WHITE, 0.34, ahead=(0.30, AHEAD))
     alone = detect(view(ground), CFG)
     assert alone.mode == 'right' and alone.angle is not None
-    # полоса блика шириной с ленту лежит вдоль дороги ближе к роботу, чем лента
-    shine(ground, (0.0, AHEAD), (0.13, 0.17), 110)
-    image = view(ground)
-    # без подсказки побеждает более длинная цепочка — блик
-    assert abs(detect(image, CFG).error - alone.error) > 0.2
-    # с направлением прошлого кадра остаётся лента
-    kept = detect(image, CFG, hint=alone.angle)
-    assert kept.mode == 'right' and abs(kept.error - alone.error) < 0.03
-    # подсказка не мешает, когда лента одна, и не нужна, когда полосы нет
-    assert detect(view(lane(floor())), CFG, hint=0.3).mode == 'pair'
-    assert detect(view(floor()), CFG, hint=0.1).error is None
-    # цель в стороне от прошлой больше чем на hint_jump — полоса потеряна
-    assert detect(view(lane(floor())), CFG, hint=0.6).error is None
-    assert detect(view(lane(floor())), replace(CFG, hint_jump=1.0), hint=0.6).mode == 'pair'
+    assert detect(view(ground), CFG, hint=alone.angle + 0.6).error is None
 
 
 def test_glare_on_bluish_asphalt_is_told_from_white_paint():
@@ -248,10 +242,10 @@ def test_band_across_the_road_is_not_a_boundary():
     tape_across = box((0.55, 0.58), (-0.60, 0.60))
     ground[tape_across] = WHITE
     assert detect(view(ground), CFG).error is None
-    # та же полоса вместе с лентой справа от робота: ведёт лента
+    # та же полоса вместе с лентой справа от робота — внешняя граница левого поворота
     tape(ground, WHITE, 0.34, ahead=(0.0, 0.55))
     road = detect(view(ground), CFG)
-    assert road.mode == 'right' and abs(road.error) < 0.12
+    assert road.mode == 'right'
 
 
 def test_contrast_parameters_are_validated():

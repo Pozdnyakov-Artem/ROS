@@ -91,8 +91,8 @@ def generate_launch_description():
         DeclareLaunchArgument('platform', default_value='sim', choices=['sim', 'fake', 'robot']),
         # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора
         DeclareLaunchArgument('runtime_limits', default_value='r6', choices=['r6', 'sim']),
-        # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, glare,
-        # sensors — профиль узла disturb, контур слушает /disturbed/...
+        # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, real_blind,
+        # glare, sensors — профиль узла disturb, контур слушает /disturbed/...
         DeclareLaunchArgument('disturb', default_value='off'),
     ]
     try:

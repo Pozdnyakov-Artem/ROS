@@ -310,28 +310,27 @@ def follow(arcs, angles, cfg):
 def chains(arcs, angles, cfg, side, unsure=False):
     """Одна лента: цепочки вдоль правой или левой границы, (цепочка, начата уверенно)."""
     # Цепочка начинается с каждого ещё не занятого пересечения, иначе короткое пятно рядом
-    # с роботом (стрелка, складка, блик) перехватывает цепочку у ленты.
+    # с роботом (стрелка, складка, блик) перехватывает цепочку у ленты. Сначала строятся
+    # цепочки от уверенных пересечений, потом (unsure) — от оставшихся неуверенных.
     options = [candidates(arc, angles, cfg, side) for arc in arcs]
     groups = []
     taken = set()
-    for first, arc in enumerate(arcs):
-        # сначала уверенные пересечения, из них — ближние к оси робота
-        for option in sorted(options[first], key=lambda o: (not o[4], abs(o[0]))):
-            if (first,) + option[1:3] in taken:
-                continue
-            link = step(arc, [option], None, unsure)
-            if link is None:
-                continue
-            trace = [link[:3]]
-            taken.add((first,) + link[3])
-            for i in range(first + 1, len(arcs)):
-                if arcs[i][0] - trace[-1][0] > 0.08:
-                    break
-                link = step(arcs[i], options[i], trace[-1][1])
-                if link is not None:
-                    trace.append(link[:3])
-                    taken.add((i,) + link[3])
-            groups.append((trace, option[4]))
+    for sure in (True, False) if unsure else (True,):
+        for first, arc in enumerate(arcs):
+            for option in sorted(options[first], key=lambda o: abs(o[0])):
+                if option[4] != sure or (first,) + option[1:3] in taken:
+                    continue
+                link = step(arc, [option], None, unsure)
+                trace = [link[:3]]
+                taken.add((first,) + link[3])
+                for i in range(first + 1, len(arcs)):
+                    if arcs[i][0] - trace[-1][0] > 0.08:
+                        break
+                    link = step(arcs[i], options[i], trace[-1][1])
+                    if link is not None:
+                        trace.append(link[:3])
+                        taken.add((i,) + link[3])
+                groups.append((trace, sure))
     return groups
 
 
@@ -350,8 +349,13 @@ def single(arcs, angles, cfg, hint):
     """Ведение по одной ленте: (цепочка, 'right' или 'left')."""
     # сначала правая граница (внешняя на левых поворотах), затем левая
     found = [(trace, side, sure) for side in ('right', 'left')
-             for trace, sure in chains(arcs, angles, cfg, side, hint is not None)
-             if beside(trace, side, cfg)]
+             for trace, sure in chains(arcs, angles, cfg, side, hint is not None)]
+    # Граница должна быть видна рядом с роботом. Если она там есть, годятся и другие
+    # цепочки с той же стороны: на крутом повороте лента уходит поперёк курса, и её
+    # дальний участок не связать в одну цепочку с ближним.
+    anchored = {side for trace, side, sure in found
+                if sure and len(trace) >= 2 and beside(trace, side, cfg)}
+    found = [t for t in found if t[1] in anchored or beside(t[0], t[1], cfg)]
     firm = [t for t in found if t[2]]
     best = max(firm, key=lambda t: len(t[0]), default=([], 'right'))
     if hint is None:
@@ -360,16 +364,11 @@ def single(arcs, angles, cfg, hint):
     def off(item):
         return abs(aim(item[0], cfg)[1] - hint)
 
-    if len(best[0]) >= cfg.min_pairs:
-        # полоса от кадра к кадру сдвигается мало: из сравнимых по длине цепочек берётся
-        # та, что ведёт туда же, куда прошлый кадр (полоса блика ведёт в сторону)
-        rivals = [t for t in firm if len(t[0]) >= max(cfg.min_pairs, len(best[0]) // 2)]
-        best = min(rivals, key=off)
-        if off(best) <= cfg.hint_jump:
-            return best[:2]
-    # Уверенной цепочки нет. Лента под бликом видна только кромкой, и начать цепочку
-    # уверенно не с чего: годится и начатая с кромки, если она ведёт туда, где полоса была
-    # в прошлом кадре.
+    if len(best[0]) >= cfg.min_pairs and off(best) <= cfg.hint_jump:
+        return best[:2]
+    # Уверенной цепочки нет или она ведёт далеко в сторону от прошлого кадра. Лента под
+    # бликом видна только кромкой, и начать цепочку уверенно не с чего: годится и начатая
+    # с кромки, если она ведёт туда, где полоса была в прошлом кадре.
     kept = [t for t in found if not t[2] and len(t[0]) >= cfg.min_pairs
             and off(t) <= cfg.hint_keep]
     return max(kept, key=lambda t: len(t[0]), default=best)[:2]
@@ -408,8 +407,8 @@ def near_line(arcs, angles, cfg, left, right, top, bottom, limit, hint):
 
 def detect(image, cfg, hint=None):
     """Pair edges on arcs in the ground plane and project the target back to the image."""
-    # hint — направление цели прошлого кадра (Detection.angle): помогает выбрать ленту, когда
-    # ведём по одной границе и в кадре есть похожие на неё полосы
+    # hint — направление цели прошлого кадра (Detection.angle): скачок цели от него считается
+    # потерей полосы, а лента, видная только кромкой, принимается рядом с ним
     height, width = image.shape[:2]
     top, bottom = int(cfg.roi_top * height), int(cfg.roi_bottom * height)
     yellow = np.zeros((height, width), np.uint8)
