@@ -26,9 +26,12 @@ class ParkingConfig:
     camera_hfov: float = 2.0071286
     # лидар в base_link (для оценки центра короба важна точка обзора)
     lidar_x: float = -0.130
-    # синие клетки в HSV
-    blue_lower: tuple = (95, 100, 70)
+    # синие клетки в HSV и цветность (max - min по BGR): тёмно-синий асфальт настоящей трассы
+    # того же тона, но бледнее (S ~ 46 против ~ 126) и темнее; блик (добавка белого) снижает S
+    # клеток, но почти не меняет их цветность
+    blue_lower: tuple = (95, 85, 70)
     blue_upper: tuple = (118, 255, 255)
+    blue_min_chroma: int = 35
     # ближний край клеток ищется на линиях вперёд edge_near..edge_far через edge_step
     edge_near: float = 0.45
     edge_far: float = 1.2
@@ -38,12 +41,22 @@ class ParkingConfig:
     # начало станции: край клеток слева на таком расстоянии и почти параллелен курсу
     edge_distance: tuple = (0.25, 0.6)
     edge_angle: float = 0.26
-    # пол перед краем клеток (полоса gap_depth от края к роботу): на прямой парковки клетки
-    # прилегают к полосе (асфальт), на верхней прямой и спуске перед ними светлый пол острова;
-    # светлый пол — S <= floor_light[0] и V >= floor_light[1]
+    # пол перед краем клеток: на прямой парковки клетки прилегают к полосе (асфальт), на
+    # верхней прямой и спуске перед ними светлый пол острова за сплошной жёлтой лентой.
+    # Остров, если в полосе gap_depth от края к роботу доля светлого пола не меньше gap_light
+    # или в полосе tape_depth доля жёлтой ленты (по длине) не меньше gap_tape. Светлый пол —
+    # S <= floor_light[0], V >= floor_light[1], ярче асфальта перед роботом в floor_value_ratio
+    # раз и бледнее его в floor_chroma_ratio раз (блик на асфальте сохраняет его синеву, а
+    # общая яркость кадра на отношения не влияет)
     gap_depth: tuple = (0.03, 0.13)
-    floor_light: tuple = (60, 125)
-    gap_light: float = 0.3
+    floor_light: tuple = (60, 60)
+    floor_value_ratio: float = 1.2
+    floor_chroma_ratio: float = 0.7
+    gap_light: float = 0.4
+    tape_depth: tuple = (0.15, 0.40)
+    tape_hue: tuple = (16, 35)
+    tape_min_saturation: int = 80
+    gap_tape: float = 0.5
     # столько кадров подряд для начала станции и для решения о клетке
     start_frames: int = 3
     decide_frames: int = 3
@@ -93,12 +106,15 @@ class ParkingConfig:
         if not 0 < self.edge_near < self.edge_far:
             raise ValueError('edge_near < edge_far')
         pairs = (self.edge_left, self.edge_distance, self.probe_depth, self.gap_depth,
-                 self.marker_size, self.floor_light)
-        if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:4]) \
-                or len(pairs[4]) != 2 or len(pairs[5]) != 2:
+                 self.tape_depth, self.tape_hue, self.marker_size, self.floor_light)
+        if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:6]) \
+                or len(pairs[6]) != 2 or len(pairs[7]) != 2:
             raise ValueError('диапазоны задаются парами (меньшее, большее)')
-        if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1:
-            raise ValueError('нужно 0 <= blue_no < blue_yes <= 1')
+        if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1 \
+                or not 0 <= self.gap_tape <= 1:
+            raise ValueError('нужно 0 <= blue_no < blue_yes <= 1, доли gap_* в [0, 1]')
+        if min(self.floor_value_ratio, self.floor_chroma_ratio) <= 0:
+            raise ValueError('отношения светлого пола к асфальту должны быть > 0')
         if self.min_speed > self.drive_speed or self.drive_speed > 0.25:
             raise ValueError('скорость заезда в (min_speed, 0.25]: назад адаптер даёт до 0.25')
         counts = (self.marker_points, self.probe_min_samples, self.start_frames,
@@ -142,31 +158,85 @@ def sample(mask, fwd, left, cfg):
     return hit, inside
 
 
+def chroma(image):
+    """Цветность пикселей: max - min по каналам BGR."""
+    return (image.max(axis=2) - image.min(axis=2)).astype(np.int16)
+
+
 def blue_mask(image, cfg):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    return cv2.inRange(hsv, np.array(cfg.blue_lower, np.uint8),
+    mask = cv2.inRange(hsv, np.array(cfg.blue_lower, np.uint8),
                        np.array(cfg.blue_upper, np.uint8))
+    mask[chroma(image) < cfg.blue_min_chroma] = 0
+    return mask
+
+
+def lane_floor(hsv, colour, cfg):
+    """Яркость и цветность асфальта перед роботом (0.2..0.6 м вперёд, +-0.15 м вбок)."""
+    fwd, left = np.meshgrid(np.linspace(0.2, 0.6, 9), np.linspace(-0.15, 0.15, 7))
+    height, width = hsv.shape[:2]
+    u, v = project(fwd, left, cfg, width, height)
+    ui, vi = np.round(u).astype(int), np.round(v).astype(int)
+    ok = (ui >= 0) & (ui < width) & (vi >= 0) & (vi < height)
+    ui, vi = ui[ok], vi[ok]
+    # асфальт — самое тёмное из того, что обычно перед роботом (стрелки, линии светлее)
+    return float(np.percentile(hsv[vi, ui, 2], 25)), float(np.median(colour[vi, ui]))
 
 
 def light_mask(image, cfg):
-    """Светлый ненасыщенный пол (остров между полосами)."""
+    """Светлый ненасыщенный пол (остров между полосами): светлее и бледнее асфальта полосы."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    return cv2.inRange(hsv, np.array((0, 0, cfg.floor_light[1]), np.uint8),
+    colour = chroma(image)
+    value, tint = lane_floor(hsv, colour, cfg)
+    mask = cv2.inRange(hsv, np.array((0, 0, cfg.floor_light[1]), np.uint8),
                        np.array((179, cfg.floor_light[0], 255), np.uint8))
+    mask[(hsv[..., 2] < cfg.floor_value_ratio * value)
+         | (colour > cfg.floor_chroma_ratio * tint)] = 0
+    return mask
+
+
+def tape_mask(image, cfg):
+    """Жёлтая лента."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    return cv2.inRange(hsv, np.array((cfg.tape_hue[0], cfg.tape_min_saturation, 60), np.uint8),
+                       np.array((cfg.tape_hue[1], 255, 255), np.uint8))
+
+
+def before_edge(mask, edge, depth, cfg, rows=6):
+    """Попадания маски в полосе depth перед ближним краем клеток: (строки по длине) x глубина."""
+    u = np.array([math.cos(edge.angle), math.sin(edge.angle)])
+    n = np.array([-math.sin(edge.angle), math.cos(edge.angle)])
+    along = np.arange(cfg.edge_near, cfg.edge_far + 1e-9, cfg.edge_step)
+    dd, aa = np.meshgrid(edge.distance - np.linspace(depth[0], depth[1], rows), along)
+    pts = aa[..., None] * u + dd[..., None] * n
+    return sample(mask, pts[..., 0], pts[..., 1], cfg)
 
 
 def gap_light(mask, edge, cfg):
     """Доля светлого пола в полосе перед ближним краем клеток или None, если она не видна."""
-    u = np.array([math.cos(edge.angle), math.sin(edge.angle)])
-    n = np.array([-math.sin(edge.angle), math.cos(edge.angle)])
-    along = np.arange(cfg.edge_near, cfg.edge_far + 1e-9, cfg.edge_step)
-    depth = edge.distance - np.linspace(cfg.gap_depth[0], cfg.gap_depth[1], 6)
-    aa, dd = np.meshgrid(along, depth)
-    pts = aa[..., None] * u + dd[..., None] * n
-    hit, inside = sample(mask, pts[..., 0], pts[..., 1], cfg)
+    hit, inside = before_edge(mask, edge, cfg.gap_depth, cfg)
     if inside.sum() < 20:
         return None
     return float(hit[inside].mean())
+
+
+def gap_tape(mask, edge, cfg):
+    """Доля длины полосы tape_depth перед краем клеток, где есть жёлтая лента, или None."""
+    hit, inside = before_edge(mask, edge, cfg.tape_depth, cfg, rows=26)
+    seen = inside.any(axis=1)
+    if seen.sum() < 5:
+        return None
+    return float((hit & inside).any(axis=1)[seen].mean())
+
+
+def island_before(image, edge, cfg):
+    """Перед краем клеток светлый пол острова или его жёлтая лента (не та прямая)."""
+    light = gap_light(light_mask(image, cfg), edge, cfg)
+    tape = gap_tape(tape_mask(image, cfg), edge, cfg)
+    if light is None and tape is None:
+        return True  # пол перед краем не виден — не начинать
+    return (light is not None and light >= cfg.gap_light) \
+        or (tape is not None and tape >= cfg.gap_tape)
 
 
 @dataclass
@@ -324,9 +394,8 @@ class Parking(Station):
         ok = edge is not None and lo <= edge.distance <= hi \
             and abs(edge.angle) <= self.cfg.edge_angle
         if ok:
-            # клетки должны прилегать к полосе: светлый пол перед ними — это не та прямая
-            light = gap_light(light_mask(obs.image, self.cfg), edge, self.cfg)
-            ok = light is not None and light <= self.cfg.gap_light
+            # клетки должны прилегать к полосе: остров перед ними — это не та прямая
+            ok = not island_before(obs.image, edge, self.cfg)
         if not ok:
             self.start_count = 0
             return False

@@ -83,9 +83,12 @@ mission:
     parking.camera_pitch: 0.20
     parking.camera_hfov: 2.0071286
     parking.lidar_x: -0.130
-    # синие клетки (HSV) и их ближний край на полу слева
-    parking.blue_lower: [95, 100, 70]
+    # синие клетки (HSV) и их ближний край на полу слева; цветность (max - min по BGR) не меньше
+    # 35: тёмно-синий асфальт настоящей трассы того же тона, но бледнее (S ~ 46, цветность ~ 17),
+    # а блик снижает S клеток, но не их цветность
+    parking.blue_lower: [95, 85, 70]
     parking.blue_upper: [118, 255, 255]
+    parking.blue_min_chroma: 35
     parking.edge_near: 0.45
     parking.edge_far: 1.2
     parking.edge_step: 0.05
@@ -94,11 +97,19 @@ mission:
     # начало станции: край клеток в 0.25..0.6 м слева и не круче 15 градусов к курсу
     parking.edge_distance: [0.25, 0.6]
     parking.edge_angle: 0.26
-    # клетки прилегают к полосе: перед краем асфальт, а не светлый пол острова (как на
-    # верхней прямой и спуске); светлый пол — S <= 60, V >= 125, доля не больше 0.3
+    # клетки прилегают к полосе: перед краем асфальт, а не остров (как на верхней прямой и
+    # спуске). Остров — светлый пол (S <= 60, в 1.2 раза ярче и в 0.7 раза бледнее асфальта
+    # перед роботом: блик и общая яркость отношения не меняют) на 0.4 полосы 3..13 см от края
+    # или сплошная жёлтая лента на половине длины полосы 15..40 см от края
     parking.gap_depth: [0.03, 0.13]
-    parking.floor_light: [60, 125]
-    parking.gap_light: 0.3
+    parking.floor_light: [60, 60]
+    parking.floor_value_ratio: 1.2
+    parking.floor_chroma_ratio: 0.7
+    parking.gap_light: 0.4
+    parking.tape_depth: [0.15, 0.40]
+    parking.tape_hue: [16, 35]
+    parking.tape_min_saturation: 80
+    parking.gap_tape: 0.5
     # столько кадров подряд для начала станции и для решения о клетке
     parking.start_frames: 3
     parking.decide_frames: 3
