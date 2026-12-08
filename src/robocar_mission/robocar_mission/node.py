@@ -12,7 +12,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
-from robocar_mission import light, mission
+from robocar_mission import brake, light, mission
 from robocar_mission.registry import STATIONS
 from sensor_msgs.msg import Image, Imu, LaserScan
 from std_msgs.msg import String
@@ -88,6 +88,9 @@ class MissionNode(Node):
         # лидар на robocar: 0.130 м позади оси колёс, повёрнут на pi
         self.declare_parameter('laser_x', -0.130)
         self.declare_parameter('laser_yaw', math.pi)
+        # только для проверок в симуляторе: ошибка масштаба одометрии (координаты и
+        # скорость умножаются на odom_scale)
+        self.declare_parameter('odom_scale', 1.0)
 
         get = self.get_parameter
         values = {name: get('light_' + name).value for name in (
@@ -106,8 +109,10 @@ class MissionNode(Node):
         gaps = [float(v) for v in get('station_gap').value][:len(stations)]
         min_paths += [0.0] * (len(stations) - len(min_paths))
         gaps += [0.0] * (len(stations) - len(gaps))
+        self.brake_cfg = declare_config(self, 'brake', brake.BrakeConfig)
         self.mission = mission.Mission(self.mission_cfg, stations, get('start_state').value,
-                                       min_paths, gaps)
+                                       min_paths, gaps, self.brake_cfg)
+        self.odom_scale = float(get('odom_scale').value)
         self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
 
         self.obs = mission.Observation(now=0.0)
@@ -139,6 +144,8 @@ class MissionNode(Node):
         state = self.mission.state
         if state != self.last_state:
             extra = f', путь {self.mission.path:.2f} м' if state != mission.WAIT_GREEN else ''
+            if state == mission.BRAKE_STOP:
+                extra += ', ' + self.mission.brake_note
             self.get_logger().info(f'состояние {state}{extra}')
             self.last_state = state
         # станция может описать, что она сейчас делает
@@ -172,11 +179,12 @@ class MissionNode(Node):
     def on_odom(self, msg):
         p = msg.pose.pose.position
         self.odom_seen = True
-        self.obs.x, self.obs.y = p.x, p.y
+        self.obs.x, self.obs.y = p.x * self.odom_scale, p.y * self.odom_scale
         self.obs.yaw = yaw_of(msg.pose.pose.orientation)
-        self.obs.speed = msg.twist.twist.linear.x
+        self.obs.speed = msg.twist.twist.linear.x * self.odom_scale
+        self.obs.yaw_rate = msg.twist.twist.angular.z
         self.standing = abs(self.obs.speed) < 1e-3 and abs(msg.twist.twist.angular.z) < 1e-3
-        self.mission.on_odom(self.now(), p.x, p.y, self.obs.speed)
+        self.mission.on_odom(self.now(), self.obs.x, self.obs.y, self.obs.speed)
 
     def on_imu(self, msg):
         t = seconds(msg.header.stamp)
