@@ -1,7 +1,10 @@
 """Стейт-машина заезда без ROS: старт по зелёному, торможение и станции трассы."""
 
+from collections import deque
 from dataclasses import dataclass
 import math
+
+from robocar_mission import brake
 
 WAIT_GREEN = 'WAIT_GREEN'
 RUNUP = 'RUNUP'
@@ -17,7 +20,8 @@ class MissionConfig:
     runup_speed: float = 0.28
     # путь от старта до середины зоны торможения для ведущей оси, м
     brake_distance: float = 2.72
-    # команда стоп раньше цели на тормозной путь, м
+    # команда стоп раньше цели на тормозной путь при скорости runup_speed, м; на меньшей
+    # скорости тормозной путь меньше пропорционально её квадрату
     stop_margin: float = 0.0
     # сколько стоять после полной остановки (регламент: не меньше 1 с)
     stop_time: float = 1.5
@@ -42,6 +46,8 @@ class Observation:
     y: float = 0.0
     yaw: float = 0.0
     speed: float = 0.0
+    # угловая скорость по одометрии, рад/с
+    yaw_rate: float = 0.0
     # путь по одометрии от зелёного сигнала
     path: float = 0.0
     # команда регулятора полосы и его ошибка (None — полоса потеряна)
@@ -76,8 +82,17 @@ class Station:
 
 class Mission:
 
-    def __init__(self, cfg, stations=(), state=WAIT_GREEN, min_paths=(), gaps=()):
+    def __init__(self, cfg, stations=(), state=WAIT_GREEN, min_paths=(), gaps=(),
+                 brake_cfg=None):
         self.cfg = cfg
+        # уточнение точки остановки по кадру; None — только одометрия
+        self.brake_cfg = brake_cfg if brake_cfg is not None and brake_cfg.use_camera else None
+        self.brake_grid = None
+        self.brake_stamp = None
+        self.brake_targets = deque(maxlen=brake_cfg.median_frames if brake_cfg else 1)
+        # путь от старта до середины зоны торможения: по кадру или brake_distance
+        self.brake_target = cfg.brake_distance
+        self.brake_frames = 0
         self.stations = list(stations)
         # станция может начаться не раньше min_paths[i] м пути от старта и не раньше gaps[i] м
         # после конца предыдущей: детекторы станций смотрят только в кадр и могут ошибиться
@@ -125,12 +140,48 @@ class Mission:
                 and abs(speed) < self.cfg.still_speed:
             self.stop_since = now
 
+    def refine_brake(self, obs):
+        """Уточнить точку остановки по краям зоны торможения в новом кадре."""
+        cfg = self.brake_cfg
+        if cfg is None or obs.image is None or obs.image_stamp == self.brake_stamp:
+            return
+        self.brake_stamp = obs.image_stamp
+        if self.path < self.cfg.brake_distance - cfg.search_distance:
+            return
+        if self.brake_grid is None:
+            self.brake_grid = brake.ground_grid(obs.image.shape, cfg)
+        near, far = brake.zone_edges(obs.image, cfg, self.brake_grid)
+        rest = brake.rest_to_center(near, far, cfg)
+        if rest is None:
+            return
+        # кадр снят раньше: за это время робот уже проехал часть пути
+        lag = 0.0 if obs.image_stamp is None else obs.now - obs.image_stamp
+        target = self.path + rest - abs(obs.speed) * min(max(lag, 0.0), cfg.max_lag)
+        if abs(target - self.cfg.brake_distance) > cfg.max_correction:
+            return
+        self.brake_frames += 1
+        self.brake_targets.append(target)
+        self.brake_target = sorted(self.brake_targets)[len(self.brake_targets) // 2]
+
+    def stop_path(self, speed):
+        """Тормозной путь на текущей скорости."""
+        return self.cfg.stop_margin * min(1.0, (speed / self.cfg.runup_speed) ** 2)
+
+    @property
+    def brake_note(self):
+        """Откуда взята точка остановки (для журнала)."""
+        if self.brake_frames:
+            return f'середина зоны на {self.brake_target:.2f} м по {self.brake_frames} кадрам'
+        return f'середина зоны на {self.brake_target:.2f} м по одометрии'
+
     def step(self, obs):
         """Команда (linear, angular) на этом шаге."""
         obs.path = self.path
-        if self.base == RUNUP and self.path >= self.cfg.brake_distance - self.cfg.stop_margin:
-            self.base = BRAKE_STOP
-            self.stop_since = None
+        if self.base == RUNUP:
+            self.refine_brake(obs)
+            if self.path >= self.brake_target - self.stop_path(obs.speed):
+                self.base = BRAKE_STOP
+                self.stop_since = None
         if self.base == BRAKE_STOP and self.stop_since is not None \
                 and obs.now - self.stop_since >= self.cfg.stop_time:
             self.base = CRUISE

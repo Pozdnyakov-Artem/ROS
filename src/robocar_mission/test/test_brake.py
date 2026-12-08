@@ -1,0 +1,199 @@
+import math
+
+import cv2
+import numpy as np
+import pytest
+from robocar_mission import brake, mission
+
+CFG = brake.BrakeConfig()
+# цвета симулятора (HSV): зона разгона, фон зоны торможения, её жёлтые полосы, асфальт
+TEAL, BROWN, YELLOW, ASPHALT = (86, 192, 141), (19, 92, 129), (25, 212, 248), (105, 36, 100)
+
+
+def bgr(hsv):
+    return cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0]
+
+
+def floor_image(near, depth=0.36, stripes=True, glare=None, spot=None, cfg=CFG,
+                shape=(480, 640)):
+    """Кадр пола: зона торможения начинается в near м от камеры (может быть < 0)."""
+    height, width = shape
+    f = width / 2 / math.tan(cfg.camera_hfov / 2)
+    c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
+    image = np.full((height, width, 3), 120, np.uint8)
+    for row in range(height):
+        t = (row + 0.5 - height / 2) / f
+        if t * c + s <= 0:
+            continue  # выше горизонта
+        d = cfg.camera_height * (c - t * s) / (t * c + s)
+        if d < near:
+            color = TEAL
+        elif d >= near + depth:
+            color = ASPHALT
+        elif stripes and (d - near) % 0.07 > 0.05:
+            color = YELLOW
+        else:
+            color = BROWN
+        if glare is not None and glare[0] <= d < glare[1]:
+            # блик высветляет пол: тон остаётся, насыщенность падает
+            color = (color[0], 30, 235) if len(glare) < 3 else glare[2]
+        if spot is not None and spot[0] <= d < spot[1]:
+            color = BROWN
+        image[row] = bgr(color)
+    return image
+
+
+@pytest.mark.parametrize('near', [0.6, 0.45, 0.3, 0.15])
+def test_both_edges_seen(near):
+    found = brake.zone_edges(floor_image(near), CFG)
+    assert found[0] == pytest.approx(near, abs=0.02)
+    assert found[1] == pytest.approx(near + 0.36, abs=0.04)
+
+
+def test_near_edge_under_camera_leaves_far_edge():
+    near, far = brake.zone_edges(floor_image(-0.1), CFG)
+    assert near is None
+    assert far == pytest.approx(0.26, abs=0.01)
+
+
+def test_far_zone_gives_near_edge_only():
+    near, far = brake.zone_edges(floor_image(0.8), CFG)
+    assert near == pytest.approx(0.8, abs=0.04)
+    assert far is None
+
+
+def test_no_zone_in_frame():
+    assert brake.zone_edges(floor_image(3.0), CFG) == (None, None)
+    # камера уже за зоной
+    assert brake.zone_edges(floor_image(-0.5), CFG) == (None, None)
+
+
+def test_band_of_wrong_depth_is_not_the_zone():
+    assert brake.zone_edges(floor_image(0.3, depth=0.15), CFG) == (None, None)
+    assert brake.zone_edges(floor_image(0.3, depth=0.50), CFG) == (None, None)
+    assert brake.zone_edges(floor_image(0.3, depth=0.04), CFG) == (None, None)
+
+
+@pytest.mark.parametrize('glare', [(0.40, 0.42), (0.38, 0.50)])
+def test_glare_inside_zone_does_not_split_it(glare):
+    near, far = brake.zone_edges(floor_image(0.3, glare=glare), CFG)
+    assert near == pytest.approx(0.3, abs=0.02)
+    assert far == pytest.approx(0.66, abs=0.04)
+
+
+def test_zone_mostly_under_glare_is_still_found():
+    # тёплыми остались только первые 7 см зоны, дальше блик до самого её края
+    near, far = brake.zone_edges(floor_image(0.3, glare=(0.37, 0.66)), CFG)
+    assert near == pytest.approx(0.3, abs=0.02)
+    assert far == pytest.approx(0.66, abs=0.04)
+    # блик без единого тёплого ряда зоной не считается
+    assert brake.zone_edges(floor_image(3.0, glare=(0.3, 0.66, (25, 30, 235))), CFG) \
+        == (None, None)
+    # засвеченный добела блик поперёк зоны её не делит
+    near, far = brake.zone_edges(floor_image(0.3, glare=(0.40, 0.50, (0, 0, 255))), CFG)
+    assert (near, far) == (pytest.approx(0.3, abs=0.02), pytest.approx(0.66, abs=0.04))
+
+
+def test_glare_is_not_taken_for_the_far_edge():
+    # ближний край уже под камерой, блик посреди зоны: дальний край — за бликом
+    near, far = brake.zone_edges(floor_image(-0.05, glare=(0.12, 0.20)), CFG)
+    assert near is None
+    assert far == pytest.approx(0.31, abs=0.01)
+
+
+def test_warm_spot_before_zone_is_skipped():
+    near, far = brake.zone_edges(floor_image(0.45, spot=(0.20, 0.24)), CFG)
+    assert near == pytest.approx(0.45, abs=0.02)
+    assert far == pytest.approx(0.81, abs=0.04)
+
+
+def test_rest_uses_nearest_visible_edge():
+    # ось колёс позади камеры на camera_x, середина зоны в 0.18 м за ближним краем
+    assert brake.rest_to_center(0.30, 0.66, CFG) == pytest.approx(0.30 + 0.06 + 0.18)
+    assert brake.rest_to_center(None, 0.30, CFG) == pytest.approx(0.30 + 0.06 - 0.18)
+    assert brake.rest_to_center(0.9, None, CFG) is None
+    assert brake.rest_to_center(None, None, CFG) is None
+
+
+def test_bad_config_rejected():
+    with pytest.raises(ValueError):
+        brake.BrakeConfig(zone_depth=0.0).validate()
+    with pytest.raises(ValueError):
+        brake.BrakeConfig(zone_lower=(8, 60)).validate()
+    with pytest.raises(ValueError):
+        brake.BrakeConfig(min_distance=0.95, max_distance=1.0).validate()
+
+
+MISSION = mission.MissionConfig(runup_speed=0.28, brake_distance=2.72, stop_margin=0.09)
+ZONE_NEAR = 2.54  # путь оси от старта до ближнего края зоны
+
+
+def run_to_stop(odom_scale, start_shift=0.0, brake_cfg=CFG, image=True):
+    """Проехать разгон с ошибкой одометрии; настоящий путь оси в момент команды стоп."""
+    m = mission.Mission(MISSION, brake_cfg=brake_cfg)
+    m.on_odom(0.0, 0.0, 0.0, 0.0)
+    for _ in range(3):
+        m.on_light('green')
+    true, now = start_shift, 0.0
+    while m.state == mission.RUNUP and true < 4.0:
+        true += 0.28 / 15
+        now += 1 / 15
+        m.on_odom(now, (true - start_shift) * odom_scale, 0.0, 0.28 * odom_scale)
+        frame = floor_image(ZONE_NEAR - true - CFG.camera_x) if image else None
+        m.step(mission.Observation(now=now, speed=0.28 * odom_scale, lane_linear=0.2,
+                                   image=frame, image_stamp=now))
+    return true, m
+
+
+@pytest.mark.parametrize('scale', [0.9, 0.95, 1.0, 1.05, 1.1])
+@pytest.mark.parametrize('shift', [-0.05, 0.05])
+def test_camera_fixes_odometry_scale_and_start_shift(scale, shift):
+    true, m = run_to_stop(scale, shift)
+    assert m.state == mission.BRAKE_STOP
+    assert m.brake_frames > 5
+    # команда стоп за тормозной путь до середины зоны (2.72 м настоящего пути)
+    assert true == pytest.approx(2.72 - 0.09 * min(1.0, scale ** 2), abs=0.03)
+
+
+def test_odometry_alone_misses_by_scale_error():
+    true, m = run_to_stop(0.9, image=False)
+    assert m.brake_frames == 0
+    assert true == pytest.approx((2.72 - 0.09 * 0.81) / 0.9, abs=0.02)
+
+
+def test_camera_can_be_switched_off():
+    true, m = run_to_stop(0.9, brake_cfg=brake.BrakeConfig(use_camera=False))
+    assert m.brake_frames == 0
+    assert true == pytest.approx((2.72 - 0.09 * 0.81) / 0.9, abs=0.02)
+
+
+def test_estimate_far_from_odometry_is_rejected():
+    # тёплая полоса глубиной с зону за метр до неё: по одометрии там зоны быть не может
+    m = mission.Mission(MISSION, brake_cfg=CFG)
+    m.on_odom(0.0, 0.0, 0.0, 0.0)
+    for _ in range(3):
+        m.on_light('green')
+    m.on_odom(1.0, 1.6, 0.0, 0.28)
+    m.step(mission.Observation(now=1.0, speed=0.28, lane_linear=0.2,
+                               image=floor_image(0.3), image_stamp=1.0))
+    assert m.brake_frames == 0
+    assert m.brake_target == 2.72
+
+
+def test_stop_path_shrinks_with_speed():
+    m = mission.Mission(MISSION)
+    assert m.stop_path(0.28) == pytest.approx(0.09)
+    assert m.stop_path(0.4) == pytest.approx(0.09)
+    assert m.stop_path(0.1) == pytest.approx(0.09 * (0.1 / 0.28) ** 2)
+
+
+def test_frame_lag_moves_target_closer():
+    m = mission.Mission(MISSION, brake_cfg=CFG)
+    m.on_odom(0.0, 0.0, 0.0, 0.0)
+    for _ in range(3):
+        m.on_light('green')
+    m.on_odom(1.0, 2.2, 0.0, 0.28)
+    # кадр снят 0.1 с назад: за это время робот проехал 0.028 м
+    m.step(mission.Observation(now=1.0, speed=0.28, lane_linear=0.2,
+                               image=floor_image(0.3), image_stamp=0.9))
+    assert m.brake_target == pytest.approx(2.2 + 0.3 + 0.06 + 0.18 - 0.028, abs=0.015)

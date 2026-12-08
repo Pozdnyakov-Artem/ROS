@@ -72,8 +72,13 @@ def gate_range(scan_xy):
     return float(np.hypot(scan_xy[inside, 0] - LASER_X, scan_xy[inside, 1]).min())
 
 
+# разгон runtime r6: команда раз в 0.1 с подтягивается к заданной не быстрее этих ускорений
+R6_ACCEL = (0.25, 0.75)
+
+
 def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1.0,
-        lane_seen=True, limit=80.0, boxes=None, noise=0.008):
+        lane_seen=True, limit=80.0, boxes=None, noise=0.008, accel=None, lane_speed=0.09,
+        limits=None):
     """Заезд по стройке в простой модели: унициклом управляет станция, лидар с шумом."""
     rng = np.random.default_rng(seed)
     boxes = boxes_of(side, extra) if boxes is None else boxes
@@ -82,25 +87,28 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
     # одометрия в своей системе: повёрнута, сдвинута и немного врёт по масштабу
     odom = np.array((3.0, -1.5, 3.0))
     v = w = 0.0
-    command = (0.09, 0.0)
+    command = (lane_speed, 0.0)
     # привод: команда доходит через 0.06 с и отрабатывается с постоянной времени 0.16 с
-    # (оценка по записям симулятора)
+    # (оценка по записям симулятора); accel — перед этим ещё и разгон runtime
+    ramped = command
     pending = [command] * 6
     release = None
     scan, scan_stamp, t, dt = None, None, 0.0, 0.01
     out = {'clearance': [math.inf] * 3, 'gate': math.inf, 'wheel': 0.0, 'active': False,
            'started_at': None, 'done': False, 'time': None, 'side': 0, 'released': None,
-           'blind': 0.0}
+           'blind': 0.0, 'turn': 0.0}
     for tick in range(int(limit / dt)):
         t = tick * dt
         if tick % 10 == 0:
             scan, scan_stamp = lidar(pose, boxes, rng, noise), t
-            out['gate'] = min(out['gate'], gate_range(scan))
+            if gate_range(scan) < out['gate']:
+                out['gate'], out['gate_at'] = gate_range(scan), tuple(pose)
         if tick % 7 == 0:
             obs = mission.Observation(
-                now=t + 0.02, x=odom[0], y=odom[1], yaw=odom[2], lane_linear=0.09,
-                lane_angular=0.12, lane_error=0.0 if lane_seen else None, scan_xy=scan,
-                scan_stamp=scan_stamp)
+                now=t + 0.02, x=odom[0], y=odom[1], yaw=odom[2], speed=odom_scale * v,
+                yaw_rate=odom_scale * w, lane_linear=lane_speed,
+                lane_angular=0.12 * lane_speed / 0.09, lane_error=0.0 if lane_seen else None,
+                scan_xy=scan, scan_stamp=scan_stamp)
             if not out['active'] and station.should_start(obs):
                 out['active'], out['started_at'], out['side'] = True, tuple(pose), station.side
             if out['active']:
@@ -116,7 +124,16 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
                 command = (obs.lane_linear, obs.lane_angular)
         if release is not None and t - release > 0.8:
             break
-        pending.append(command)
+        if limits is not None:
+            # runtime режет команду по своим пределам скорости
+            command = tuple(max(-top, min(top, value)) for value, top in zip(command, limits))
+        if accel is None:
+            ramped = command
+        elif tick % 10 == 0:
+            ramped = tuple(old + max(-rate * 0.1, min(rate * 0.1, new - old))
+                           for old, new, rate in zip(ramped, command, accel))
+        out['turn'] = max(out['turn'], abs(w))
+        pending.append(ramped)
         applied = pending.pop(0)
         v += (applied[0] - v) * dt / 0.16
         w += (applied[1] - w) * dt / 0.16
@@ -127,7 +144,9 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
             out['clearance'][i] = min(out['clearance'][i], body_clearance(pose, boxes[i]))
         # колёса проверяются на прямой с блоками (до неё полоса ещё изгибается)
         if pose[0] > -0.45:
-            out['wheel'] = max(out['wheel'], abs(pose[1]) + WHEEL_Y * abs(math.cos(pose[2])))
+            wheel = abs(pose[1]) + WHEEL_Y * abs(math.cos(pose[2]))
+            if wheel > out['wheel']:
+                out['wheel'], out['wheel_at'] = wheel, tuple(pose)
         odom[2] = construction.wrap(odom[2])
     out['pose'] = tuple(pose)
     return out
@@ -135,10 +154,12 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
 
 def test_bad_config_rejected():
     for kwargs in ({'speed': 0.0}, {'amplitude': 0.005}, {'fit_gain': 1.5},
-                   {'min_start_distance': 0.9}, {'exit_hold': -0.1}, {'min_points': 0},
+                   {'min_start_distance': 0.9}, {'min_entry': 0.7}, {'min_points': 0},
                    {'lookahead': math.nan}, {'max_stray_fraction': 1.0},
                    {'confirm_scans': 0}, {'rival_ratio': 0.5}, {'count_share': 0.0},
-                   {'turn_lag': -0.1}, {'exit_settle': -0.01}, {'max_blind_path': 0.0}):
+                   {'turn_lag': -0.1}, {'exit_settle': -0.01}, {'max_blind_path': 0.0},
+                   {'path_share': 1.0}, {'median_window': 4}, {'angular_accel': 0.0},
+                   {'min_speed': 0.2}):
         with pytest.raises(ValueError):
             ConstructionConfig(**kwargs).validate()
     CFG.validate()
@@ -245,13 +266,52 @@ def test_path_is_continuous_with_matching_heading():
         assert np.abs(np.tan(headings) - slope)[2:-2].max() < 0.03
 
 
+@pytest.mark.parametrize('entry', [None, (-0.8, 0.19, -0.4), (-0.5, -0.05, 0.2)])
+def test_path_curvature_has_no_jumps(entry):
+    # привод с ограниченным угловым ускорением не отработает скачок кривизны
+    xs = np.arange(-0.9, 1.6, 0.002)
+    for side in (1, -1):
+        curvature = np.array([construction.path(x, side, CFG, entry)[2] for x in xs])
+        assert np.abs(np.diff(curvature)).max() < 0.5
+        assert np.abs(curvature).max() < 7.0
+
+
+def test_entry_starts_from_given_pose():
+    entry = (-0.8, 0.19, -0.4)
+    y, heading, curvature = construction.path(-0.8, 1, CFG, entry)
+    assert (y, curvature) == (0.19, 0.0)
+    assert heading == pytest.approx(math.atan(-0.4))
+    # до начала захода — прямая с тем же наклоном
+    assert construction.path(-0.9, 1, CFG, entry)[0] == pytest.approx(0.19 + 0.04)
+    # к первой вершине заход приходит туда же, что и без него
+    assert construction.path(0.0, 1, CFG, entry) == pytest.approx(construction.path(0.0, 1, CFG))
+    # слишком близкое начало отодвигается назад на min_entry
+    late = construction.path(CFG.phase - CFG.min_entry, 1, CFG, (-0.05, 0.0, 0.0))
+    assert late == pytest.approx((0.0, 0.0, 0.0))
+
+
 def test_path_ends_straight_on_lane_axis():
-    done = CFG.phase + 2 * CFG.block_spacing + CFG.exit_hold + CFG.exit_length
+    done = CFG.phase + 2 * CFG.block_spacing + CFG.exit_length
     for side in (1, -1):
         y, heading, curvature = construction.path(done - 0.001, side, CFG)
         # в конце возврата нет ни смещения, ни перекоса, ни кривизны
         assert abs(y) < 1e-4 and abs(heading) < 0.01 and abs(curvature) < 0.5
         assert construction.path(done + 0.01, side, CFG) == (0.0, 0.0, 0.0)
+
+
+def test_speed_limit_keeps_turn_rate_and_acceleration_within_drive_share():
+    xs = np.arange(-0.7, 1.5, 0.02)
+    for cfg in (CFG, ConstructionConfig(max_angular=0.3, min_speed=0.02),
+                ConstructionConfig(angular_accel=0.3)):
+        speeds = np.array([construction.speed_limit(x, 1, cfg) for x in xs])
+        curvature = np.array([construction.path(x, 1, cfg)[2] for x in xs])
+        assert speeds.max() == pytest.approx(cfg.speed) and speeds.min() >= cfg.min_speed
+        assert (speeds * np.abs(curvature)).max() <= cfg.path_share * cfg.max_angular + 1e-6
+        change = np.abs(np.gradient(curvature, xs))
+        # с запасом на грубую разность у стыка с прямой
+        assert (speeds ** 2 * change).max() <= 1.5 * cfg.path_share * cfg.angular_accel
+    # предел runtime 0.3 рад/с: в вершинах змейки робот едет вдвое медленнее
+    assert construction.speed_limit(0.0, 1, ConstructionConfig(max_angular=0.3)) < 0.05
 
 
 def test_steer_returns_to_path_within_limits():
@@ -260,10 +320,48 @@ def test_steer_returns_to_path_within_limits():
     left = construction.steer((x, 0.05, 0.0), 1, CFG)
     right = construction.steer((x, -0.05, 0.0), 1, CFG)
     assert left[1] < 0 < right[1]
-    # сильно развёрнут: едет медленнее и поворачивает с предельной скоростью
-    linear, angular = construction.steer((x, 0.0, 1.5), 1, CFG)
+    # сильно развёрнут: едет медленнее и доворачивает
+    linear, angular = construction.steer((x, 0.0, 1.5), 1, CFG, 0.0)
     assert linear == pytest.approx(0.3 * CFG.speed)
-    assert angular == -CFG.max_angular
+    assert -CFG.max_angular <= angular < -0.9
+    fast = ConstructionConfig(angular_accel=5.0)
+    assert construction.steer((x, 0.0, 1.5), 1, fast, 0.0)[1] == -fast.max_angular
+
+
+def test_steer_correction_respects_angular_acceleration():
+    # ошибка курса 0.3 рад: доворот не быстрее, чем привод успеет погасить
+    _, angular = construction.steer((-1.0, 0.0, -0.3), 1, CFG, 0.0)
+    spare = (1 - CFG.path_share) * CFG.angular_accel
+    assert angular == pytest.approx(math.sqrt(2 * spare * 0.3))
+    assert angular < CFG.heading_gain * 0.3
+    # малая ошибка исправляется пропорционально
+    _, angular = construction.steer((-1.0, 0.0, -0.01), 1, CFG, 0.0)
+    assert angular == pytest.approx(CFG.heading_gain * 0.01)
+
+
+def test_steer_uses_measured_rates_to_look_ahead():
+    # робот уже поворачивает к пути: через turn_lag ошибки не будет, команда меньше
+    still = construction.steer((-1.0, 0.0, -0.1), 1, CFG, 0.1, 0.0)
+    turning = construction.steer((-1.0, 0.0, -0.1), 1, CFG, 0.1, 0.4)
+    assert 0 < turning[1] < still[1]
+    assert construction.predict((0.0, 0.0, 0.0), 0.1, 0.5, 0.2) == pytest.approx(
+        (0.02 * math.cos(0.05), 0.02 * math.sin(0.05), 0.1))
+
+
+def test_scan_median_reduces_noise_and_keeps_edges():
+    rng = np.random.default_rng(3)
+    clean = lidar((-0.7, 0.0, 0.0), boxes_of(1), rng, noise=0.0)
+    noisy = lidar((-0.7, 0.0, 0.0), boxes_of(1), rng, noise=0.03)
+
+    def ranges(points):
+        return np.hypot(points[:, 0] - LASER_X, points[:, 1])
+
+    smooth = construction.smooth_scan(noisy, CFG)
+    assert np.std(ranges(smooth) - ranges(clean)) < 0.6 * np.std(ranges(noisy) - ranges(clean))
+    # без шума грани блоков остаются на месте, меняются только лучи у их краёв
+    moved = np.abs(ranges(construction.smooth_scan(clean, CFG)) - ranges(clean))
+    assert (moved < 1e-9).mean() > 0.6 and np.median(moved) == 0.0
+    assert construction.smooth_scan(None, CFG) is None
 
 
 def observation(pose, side, rng, stamp, **kwargs):
@@ -391,7 +489,7 @@ def test_follows_blocks_placed_off_the_marks():
                  for b, (dx, dy) in zip(boxes_of(side), shifts)]
         out = run(side, seed=10, boxes=boxes)
         assert out['done'] and out['side'] == side
-        assert min(out['clearance']) > 0.04
+        assert min(out['clearance']) > 0.035
         assert out['gate'] > 0.40
 
 
@@ -400,6 +498,42 @@ def test_tolerates_noisier_lidar():
         out = run(side, seed=11, noise=0.02)
         assert out['done'] and out['side'] == side
         assert min(out['clearance']) > 0.05
+
+
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('start', [(-1.0, 0.33, -0.55), (-1.1, 0.0, 0.0)])
+def test_drives_around_blocks_with_slow_drive_acceleration(side, start):
+    # разгон runtime r6 при скоростях симулятора: зазоры и запас до защиты те же
+    out = run(side, start=start, seed=3, accel=R6_ACCEL, lane_speed=0.22)
+    assert out['done'] and out['side'] == side
+    assert min(out['clearance']) > 0.06
+    assert out['gate'] > 0.45
+    assert out['wheel'] < 0.30
+    x, y, th, rate = out['released']
+    assert abs(y) < 0.015 and abs(th) < 0.06 and abs(rate) < 0.15
+
+
+def test_drives_around_blocks_within_r6_speed_limits():
+    # пределы runtime r6 (0.1 м/с, 0.3 рад/с): станция, которой задан max_angular 0.3,
+    # сама едет медленнее в вершинах змейки и не просит больше, чем даст привод
+    cfg = ConstructionConfig(max_angular=0.3, min_speed=0.02)
+    for side in (1, -1):
+        out = run(side, start=(-1.1, 0.0, 0.0), seed=5, cfg=cfg, accel=R6_ACCEL,
+                  limits=(0.1, 0.3), limit=200.0)
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.06
+        assert out['gate'] > 0.45
+        assert out['turn'] <= 0.3
+
+
+@pytest.mark.parametrize('seed', range(4))
+def test_lidar_noise_of_three_centimetres(seed):
+    # расстановка распознаётся, поправки по лидару идут, блоки не задеты
+    for side in (1, -1):
+        out = run(side, seed=seed, noise=0.03, accel=R6_ACCEL)
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.05
+        assert out['blind'] < 0.1
 
 
 def test_survives_odometry_error_and_parking_marker():

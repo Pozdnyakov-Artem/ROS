@@ -25,25 +25,36 @@ class ConstructionConfig:
     block_width: float = 0.18
     # полуширина робота по колёсам
     robot_half_width: float = 0.108
-    # змейка оси колёс: амплитуда, сдвиг вершин относительно центров блоков, заход и выход
+    # змейка оси колёс: амплитуда, сдвиг вершин относительно центров блоков
     amplitude: float = 0.15
-    phase: float = -0.01
-    entry_length: float = 0.40
-    # после третьего блока ещё exit_hold прямо (хвост рядом с блоком), возврат на ось
-    # за exit_length и exit_settle по оси, чтобы робот отдал управление без вращения
-    exit_hold: float = 0.10
-    exit_length: float = 0.28
+    phase: float = -0.02
+    # заход на свободную сторону первого блока начинается от позы, в которой станция
+    # включилась (если она неизвестна — за entry_length до первой вершины), но не ближе
+    # min_entry: чем раньше робот отворачивает, тем дальше первый блок от коридора защиты
+    entry_length: float = 0.60
+    min_entry: float = 0.25
+    # после третьего блока плавный возврат на ось за exit_length и exit_settle по оси,
+    # чтобы робот отдал управление без вращения
+    exit_length: float = 0.45
     exit_settle: float = 0.02
     speed: float = 0.10
-    # запаздывание привода по повороту, с: кривизна пути берётся с таким упреждением
-    turn_lag: float = 0.2
+    min_speed: float = 0.03
+    # привод: предел угловой скорости и углового ускорения (runtime r6 разгоняет поворот
+    # не быстрее 0.75 рад/с^2). Траектории отдаётся доля path_share этих пределов —
+    # там, где её кривизна требует большего, робот едет медленнее; остальное — на
+    # исправление ошибок
     max_angular: float = 1.0
+    angular_accel: float = 0.75
+    path_share: float = 0.6
+    # запаздывание привода, с: команда считается для позы, где робот будет через turn_lag
+    # при измеренных скоростях
+    turn_lag: float = 0.2
     heading_gain: float = 3.0
     # на каком расстоянии вдоль пути гасится боковая ошибка и предел угла выхода на путь
     lookahead: float = 0.12
     max_approach: float = 0.7
     # станция включается, когда до первого блока по оси от min_start до start_distance
-    start_distance: float = 0.70
+    start_distance: float = 0.80
     min_start_distance: float = 0.25
     max_start_offset: float = 0.30
     max_start_heading: float = 1.0
@@ -51,6 +62,10 @@ class ConstructionConfig:
     confirm_scans: int = 2
     # сколько ещё ехать прямо после выхода, если регулятор не видит полосу
     release_extra: float = 0.15
+    # лидар относительно оси колёс; дальности сглаживаются медианой по median_window
+    # соседним лучам (шум падает примерно вдвое, края блоков остаются на месте)
+    lidar_x: float = -0.130
+    median_window: int = 7
     # поиск блоков в скане
     max_range: float = 1.8
     cluster_gap: float = 0.06
@@ -62,7 +77,7 @@ class ConstructionConfig:
     inlier_distance: float = 0.03
     min_points: int = 12
     min_block_points: int = 4
-    max_rms: float = 0.015
+    max_rms: float = 0.02
     # в полосе шириной 2 * lane_half_width допустимая доля точек мимо блоков
     lane_half_width: float = 0.36
     max_stray_fraction: float = 0.15
@@ -83,7 +98,8 @@ class ConstructionConfig:
     def validate(self):
         positive = (self.block_spacing, self.block_offset, self.block_length, self.block_width,
                     self.robot_half_width, self.amplitude, self.entry_length, self.exit_length,
-                    self.speed, self.max_angular, self.heading_gain, self.lookahead,
+                    self.min_entry, self.speed, self.min_speed, self.max_angular,
+                    self.angular_accel, self.heading_gain, self.lookahead,
                     self.max_approach, self.start_distance, self.max_start_offset,
                     self.max_start_heading,
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
@@ -93,11 +109,16 @@ class ConstructionConfig:
             raise ValueError('размеры, скорости и допуски стройки должны быть положительными')
         if not 0 <= self.min_start_distance < self.start_distance:
             raise ValueError('min_start_distance вне [0, start_distance)')
-        if min(self.release_extra, self.exit_hold, self.exit_settle, self.far_weight,
-               self.turn_lag) < 0 \
+        if min(self.release_extra, self.exit_settle, self.far_weight, self.turn_lag) < 0 \
                 or not math.isfinite(self.focus_ahead) or not 0 < self.fit_gain <= 1:
-            raise ValueError('release_extra, exit_hold, exit_settle, far_weight, turn_lag >= 0, '
+            raise ValueError('release_extra, exit_settle, far_weight, turn_lag >= 0, '
                              'fit_gain в (0, 1]')
+        if self.entry_length < self.min_entry:
+            raise ValueError('entry_length должен быть не меньше min_entry')
+        if not 0 < self.path_share < 1 or self.min_speed > self.speed:
+            raise ValueError('path_share вне (0, 1) или min_speed больше speed')
+        if self.median_window < 1 or self.median_window % 2 == 0:
+            raise ValueError('median_window должен быть нечётным и не меньше 1')
         if not 0 <= self.max_stray_fraction < 1 or not 0 < self.count_share <= 1:
             raise ValueError('max_stray_fraction вне [0, 1) или count_share вне (0, 1]')
         if not self.rival_ratio >= 1:
@@ -135,6 +156,19 @@ def block_distance(points, side, cfg):
     signed = outside + np.minimum(np.maximum(d[..., 0], d[..., 1]), 0.0)
     index = np.argmin(np.abs(signed), axis=1)
     return signed[np.arange(len(points)), index], index
+
+
+def smooth_scan(scan_xy, cfg):
+    """Скан с дальностями, сглаженными медианой по соседним лучам."""
+    if scan_xy is None or cfg.median_window < 3 or len(scan_xy) < cfg.median_window:
+        return scan_xy
+    dx, dy = scan_xy[:, 0] - cfg.lidar_x, scan_xy[:, 1]
+    r = np.hypot(dx, dy)
+    half = cfg.median_window // 2
+    # скан замкнут по кругу, поэтому соседи первого луча — последние
+    median = np.median([np.roll(r, k) for k in range(-half, half + 1)], axis=0)
+    scale = median / np.maximum(r, 1e-9)
+    return np.column_stack((cfg.lidar_x + dx * scale, dy * scale))
 
 
 def split_clusters(scan_xy, cfg):
@@ -247,50 +281,94 @@ def find_blocks(scan_xy, cfg):
     return pose, side
 
 
-def path(x, side, cfg):
+def quintic(t, length, begin, end):
+    """Полином 5-й степени между (y, y', y'') в начале и в конце: y, y', y'' в точке t."""
+    # t от 0 до 1 вдоль участка длиной length; производные по x
+    c0, c1, c2 = begin[0], begin[1] * length, begin[2] * length ** 2 / 2
+    h = end[0] - c0 - c1 - c2
+    v = end[1] * length - c1 - 2 * c2
+    a = end[2] * length ** 2 - 2 * c2
+    c3, c4, c5 = 10 * h - 4 * v + a / 2, -15 * h + 7 * v - a, 6 * h - 3 * v + a / 2
+    y = c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * c5))))
+    dy = c1 + t * (2 * c2 + t * (3 * c3 + t * (4 * c4 + t * 5 * c5)))
+    ddy = 2 * c2 + t * (6 * c3 + t * (12 * c4 + t * 20 * c5))
+    return y, dy / length, ddy / length ** 2
+
+
+def path(x, side, cfg, entry=None):
     """Траектория оси колёс в точке x: боковое смещение, курс и кривизна."""
-    # заход от оси полосы к свободной стороне первого блока, косинусоида между
-    # блоками (вершины напротив блоков), после третьего немного прямо и плавный
-    # возврат на ось: в его конце кривизна нулевая, робот перестаёт поворачивать
+    # заход от точки entry = (x, y, наклон) к свободной стороне первого блока, косинусоида
+    # между блоками (вершины напротив блоков) и возврат на ось после третьего. Заход и
+    # возврат — полиномы, у которых на стыках совпадают смещение, наклон и кривизна:
+    # угловая скорость по траектории нигде не меняется скачком
     a = -side * cfg.amplitude
+    k = math.pi / cfg.block_spacing
     start = cfg.phase
     end = cfg.phase + 2 * cfg.block_spacing
-    leave = end + cfg.exit_hold
+    x0, y0, slope0 = entry if entry is not None else (start - cfg.entry_length, 0.0, 0.0)
+    x0 = min(x0, start - cfg.min_entry)
+    vertex = (a, 0.0, -a * k * k)
     if start <= x <= end:
-        k = math.pi / cfg.block_spacing
         u = k * (x - start)
         y, dy, ddy = a * math.cos(u), -a * k * math.sin(u), -a * k * k * math.cos(u)
-    elif end < x <= leave:
-        y, dy, ddy = a, 0.0, 0.0
-    elif start - cfg.entry_length < x < start:
-        k = math.pi / cfg.entry_length
-        u = k * (x - start)
-        y = a * (1 + math.cos(u)) / 2
-        dy, ddy = -a * k * math.sin(u) / 2, -a * k * k * math.cos(u) / 2
-    elif leave < x < leave + cfg.exit_length:
-        t = (x - leave) / cfg.exit_length
-        y = a * (1 - t ** 3 * (6 * t * t - 15 * t + 10))
-        dy = -a * 30 * t * t * (t - 1) ** 2 / cfg.exit_length
-        ddy = -a * 60 * t * (2 * t * t - 3 * t + 1) / cfg.exit_length ** 2
+    elif x0 < x < start:
+        y, dy, ddy = quintic((x - x0) / (start - x0), start - x0, (y0, slope0, 0.0), vertex)
+    elif x <= x0:
+        y, dy, ddy = y0 + slope0 * (x - x0), slope0, 0.0
+    elif end < x < end + cfg.exit_length:
+        y, dy, ddy = quintic((x - end) / cfg.exit_length, cfg.exit_length, vertex,
+                             (0.0, 0.0, 0.0))
     else:
         y, dy, ddy = 0.0, 0.0, 0.0
     return y, math.atan(dy), ddy / (1 + dy * dy) ** 1.5
 
 
-def steer(pose, side, cfg):
-    """Команда (linear, angular) для движения по траектории из позы (x, y, th)."""
+def speed_limit(x, side, cfg, entry=None, step=0.02):
+    """Скорость в точке x, при которой привод успевает поворачивать по траектории."""
+    # угловая скорость v * кривизна и угловое ускорение v^2 * (изменение кривизны на метр
+    # пути) не должны превышать долю path_share пределов привода; смотрим и на step вперёд
+    turn = cfg.path_share * cfg.max_angular
+    accel = cfg.path_share * cfg.angular_accel
+    _, heading, curvature = path(x, side, cfg, entry)
+    limit = cfg.speed
+    for i in (1, 2, 3):
+        _, next_heading, ahead = path(x + i * step, side, cfg, entry)
+        change = abs(ahead - curvature) * math.cos(heading) / step
+        if abs(curvature) * limit > turn:
+            limit = turn / abs(curvature)
+        if change * limit * limit > accel:
+            limit = math.sqrt(accel / change)
+        heading, curvature = next_heading, ahead
+    return max(limit, cfg.min_speed)
+
+
+def predict(pose, speed, rate, lag):
+    """Поза через lag секунд при постоянных линейной и угловой скоростях."""
     x, y, th = pose
-    y_ref, th_ref, curvature = path(x, side, cfg)
+    mid = th + rate * lag / 2
+    return (x + speed * lag * math.cos(mid), y + speed * lag * math.sin(mid), th + rate * lag)
+
+
+def steer(pose, side, cfg, speed=None, rate=0.0, entry=None):
+    """Команда (linear, angular) для движения по траектории из позы (x, y, th)."""
+    # speed и rate — измеренные линейная и угловая скорости (None — speed из настроек).
+    # Команда дойдёт до колёс с запаздыванием, поэтому считается для позы, в которой
+    # робот тогда окажется
+    moving = cfg.speed if speed is None else max(speed, 0.0)
+    x, y, th = predict(pose, moving, rate, cfg.turn_lag)
+    y_ref, th_ref, curvature = path(x, side, cfg, entry)
     cross = (y - y_ref) * math.cos(th_ref)
     approach = math.atan(cross / cfg.lookahead)
     approach = max(-cfg.max_approach, min(cfg.max_approach, approach))
     error = wrap(th_ref - approach - th)
     # при большой ошибке курса сначала доворот, потом ход
-    linear = cfg.speed * max(0.3, math.cos(error))
-    # поворот по траектории задаётся с упреждением на запаздывание привода
-    lead = cfg.speed * cfg.turn_lag * math.cos(th_ref)
-    ahead = path(x + lead, side, cfg)[2]
-    angular = linear * ahead + cfg.heading_gain * error
+    linear = speed_limit(x, side, cfg, entry) * max(0.3, math.cos(error))
+    # исправление ошибки курса: привод набирает угловую скорость не быстрее angular_accel,
+    # поэтому при большой ошибке скорость доворота такая, чтобы успеть её погасить
+    # (v = sqrt(2 * a * ошибка)), иначе курс проскакивает и начинаются колебания
+    spare = (1 - cfg.path_share) * cfg.angular_accel
+    fix = min(cfg.heading_gain * abs(error), math.sqrt(2 * spare * abs(error)))
+    angular = max(moving, linear) * curvature + math.copysign(fix, error)
     return linear, max(-cfg.max_angular, min(cfg.max_angular, angular))
 
 
@@ -308,6 +386,8 @@ class Construction(Station):
         # переход из одометрии в систему стройки: поворот и сдвиг
         self.turn = 0.0
         self.shift = (0.0, 0.0)
+        # начало захода: (x, y, наклон) в системе стройки в момент включения станции
+        self.entry = None
         self.history = deque(maxlen=40)
         self.last_scan = None
         # путь, пройденный без поправки по лидару
@@ -361,7 +441,7 @@ class Construction(Station):
     def should_start(self, obs):
         if not self.new_scan(obs):
             return False
-        found = find_blocks(obs.scan_xy, self.cfg)
+        found = find_blocks(smooth_scan(obs.scan_xy, self.cfg), self.cfg)
         if found is None:
             self.seen = 0
             return False
@@ -376,12 +456,16 @@ class Construction(Station):
             return False
         self.anchor(self.odom_at(obs.scan_stamp), pose)
         self.blind = 0.0
+        # заход начинается там, где робот сейчас, и с его курсом
+        x, y, th = self.from_odom(obs.x, obs.y, obs.yaw)
+        self.entry = (x, y, math.tan(max(-0.6, min(0.6, th))))
         return True
 
     def correct(self, obs):
         """Поправить привязку по новому скану."""
         cfg = self.cfg
-        near = obs.scan_xy[np.hypot(obs.scan_xy[:, 0], obs.scan_xy[:, 1]) <= cfg.max_range]
+        scan = smooth_scan(obs.scan_xy, cfg)
+        near = scan[np.hypot(scan[:, 0], scan[:, 1]) <= cfg.max_range]
         if len(near) < cfg.min_block_points:
             return
         odom = self.odom_at(obs.scan_stamp)
@@ -403,10 +487,9 @@ class Construction(Station):
         # блоки давно не находятся там, где должны быть: поза потеряна, вслепую не ехать
         if self.blind > cfg.max_blind_path:
             return None
-        done = cfg.phase + 2 * cfg.block_spacing + cfg.exit_hold + cfg.exit_length \
-            + cfg.exit_settle
+        done = cfg.phase + 2 * cfg.block_spacing + cfg.exit_length + cfg.exit_settle
         # после выхода управление возвращается регулятору, когда он видит полосу
         if pose[0] >= done and (obs.lane_error is not None
                                 or pose[0] >= done + cfg.release_extra):
             return None
-        return steer(pose, self.side, cfg)
+        return steer(pose, self.side, cfg, obs.speed, obs.yaw_rate, self.entry)

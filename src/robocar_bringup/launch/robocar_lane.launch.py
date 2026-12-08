@@ -15,6 +15,12 @@ from launch_ros.actions import Node
 # пределы адаптера и разгон привода симулятора вместо пределов runtime r6
 # (0.1 м/с, 0.3 рад/с, 0.25 м/с^2, 0.75 рад/с^2)
 SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
+# скорости симулятора, но разгон как в r6: проверка станций на инерционном приводе
+SIM_SPEED_R6_ACCEL = {'max_linear': 0.40, 'max_angular': 1.25}
+# с пределами r6 стройка должна знать, что привод поворачивает не быстрее 0.3 рад/с: тогда
+# она сама едет медленнее там, где змейка требует большего (иначе runtime обрежет команду,
+# и робот не успеет отвернуть от блока)
+R6_STATIONS = {'construction.max_angular': 0.3, 'construction.min_speed': 0.02}
 # топики датчиков, которые узел помех повторяет в /disturbed/...
 SENSORS = ('/camera/image_raw', '/scan', '/odom', '/imu')
 
@@ -30,6 +36,10 @@ def stack(context):
     calib = LaunchConfiguration('calib').perform(context)
     params = [config] + ([os.path.expanduser(calib)] if calib else []) \
         + [{'use_sim_time': use_sim_time == 'true'}]
+    limits = LaunchConfiguration('runtime_limits').perform(context)
+    # пределы скорости r6 действуют на роботе и в имитации runtime_limits:=r6
+    slow_drive = platform == 'robot' or (platform == 'fake' and limits == 'r6')
+    mission_params = params + [R6_STATIONS] if slow_drive else params
     disturb = LaunchConfiguration('disturb').perform(context)
     nodes = []
     sensors = []
@@ -51,7 +61,7 @@ def stack(context):
              parameters=params,
              remappings=[('color/image', camera), ('cmd_vel', 'lane/cmd_vel')]),
         Node(package='robocar_mission', executable='mission', output='screen',
-             parameters=params, remappings=sensors),
+             parameters=mission_params, remappings=sensors),
         Node(package='robocar_safety', executable='safety_gate', output='screen',
              parameters=params, remappings=safety_out + sensors),
     ]
@@ -62,10 +72,8 @@ def stack(context):
         # /cmd_vel слушает адаптер симулятора, поэтому команды идут в имитацию runtime
         # по отдельному топику, а она пишет в /sim/cmd_vel
         to_fake = [('cmd_vel', 'fake/cmd_vel')]
-        if LaunchConfiguration('runtime_limits').perform(context) == 'sim':
-            fake_params = params + [SIM_LIMITS]
-        else:
-            fake_params = params
+        extra = {'sim': [SIM_LIMITS], 'r6accel': [SIM_SPEED_R6_ACCEL]}.get(limits, [])
+        fake_params = params + extra
         nodes += [
             Node(package='robocar_platform', executable='platform', output='screen',
                  parameters=params, remappings=to_fake),
@@ -89,8 +97,10 @@ def generate_launch_description():
         # sim — напрямую в адаптер симулятора, fake — через прослойку и имитацию runtime r6,
         # robot — через прослойку в настоящий robocar_runtime
         DeclareLaunchArgument('platform', default_value='sim', choices=['sim', 'fake', 'robot']),
-        # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора
-        DeclareLaunchArgument('runtime_limits', default_value='r6', choices=['r6', 'sim']),
+        # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора,
+        # r6accel — скорости симулятора с разгоном r6 (0.25 м/с^2, 0.75 рад/с^2)
+        DeclareLaunchArgument('runtime_limits', default_value='r6',
+                              choices=['r6', 'sim', 'r6accel']),
         # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, glare,
         # sensors — профиль узла disturb, контур слушает /disturbed/...
         DeclareLaunchArgument('disturb', default_value='off'),
