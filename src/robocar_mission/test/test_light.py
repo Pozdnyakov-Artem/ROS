@@ -97,6 +97,14 @@ def test_normal_cycle_starts(place):
     assert m.state == mission.RUNUP
 
 
+def test_small_leds_far_apart_start():
+    # светодиоды 4 пикселя с шагом 14: зелёный в 7 диаметрах от красного
+    leds = {'red': (500, 100), 'yellow': (500, 114), 'green': (500, 128)}
+    frames = [frame([('red', leds['red'])], radius=2)] * 6 \
+        + [frame([('green', leds['green'])], radius=2)] * 4
+    assert run(frames)[1].state == mission.RUNUP
+
+
 def test_green_without_red_before_does_not_start():
     states, m = run([frame([('green', RIGHT['green'])])] * 30)
     assert 'green' not in states

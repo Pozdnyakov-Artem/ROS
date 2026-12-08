@@ -86,11 +86,12 @@ mission:
       min_fill: 0.45
       max_aspect: 2.2
       # старт по зелёному только там, где до него arm_frames кадров горел красный или жёлтый
-      # (не дальше same_place диаметров лампы), и не позже memory секунд после него
+      # (не дальше same_place диаметров лампы или min_shift пикселей кадра шириной 640),
+      # и не позже memory секунд после него
       require_cycle: true
       arm_frames: 3
-      same_place: 4.0
-      min_shift: 4.0
+      same_place: 6.0
+      min_shift: 16.0
       memory: 20.0
       max_gap: 1
     # парковка: камера и лидар как у robocar
