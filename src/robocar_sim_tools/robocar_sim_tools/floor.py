@@ -46,6 +46,15 @@ def ground_homography(pose, camera):
     return intrinsic @ extrinsic
 
 
+def below_horizon(pose, camera):
+    """Маска пикселей кадра, которые смотрят на пол (ниже горизонта)."""
+    back = np.linalg.inv(ground_homography(pose, camera))
+    u, v = np.meshgrid(np.arange(camera.width, dtype=np.float32),
+                       np.arange(camera.height, dtype=np.float32))
+    # третья координата обратного отображения — 1 / глубина точки пола
+    return back[2, 0] * u + back[2, 1] * v + back[2, 2] > 0
+
+
 def facing(yaw, direction, share):
     """Сила блика по курсу: 1 лицом к окнам, 1 - share спиной к ним."""
     return 1.0 - share + share * max(0.0, math.cos(yaw - direction))

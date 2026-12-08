@@ -39,6 +39,28 @@ def test_palette_without_sky_leaves_it():
     assert np.array_equal(palette.recolor(solid('sky')), solid('sky'))
 
 
+def test_far_asphalt_is_not_painted_as_the_wall():
+    pipeline = camera.CameraPipeline(Profile(palette=True, palette_spread=(0.0, 0.0, 0.0)),
+                                     np.random.default_rng(1))
+    image = scene()
+    # дальний асфальт светлее ближнего: по цвету он между асфальтом и небом
+    for row, color in ((205, (100, 93, 86)), (215, (112, 103, 95)), (225, (120, 110, 101))):
+        image[row:row + 10] = color
+    out = cv2.cvtColor(pipeline.apply(image, (0, 0, 0, 0, 0, 0)), cv2.COLOR_BGR2HSV)
+    # ниже горизонта нет ни одного пикселя цвета стены (и синих клеток парковки)
+    blue = cv2.inRange(out[200:], (95, 100, 70), (118, 255, 255))
+    assert not blue.any()
+    assert abs(float(out[207, 320, 1]) - REAL_HSV['asphalt'][1]) < 15
+    # выше горизонта небо стало стеной
+    assert abs(float(out[100, 320, 1]) - REAL_HSV['sky'][1]) < 10
+    # без позы горизонт берётся по ровному полу
+    flat = cv2.cvtColor(pipeline.apply(image), cv2.COLOR_BGR2HSV)
+    assert not cv2.inRange(flat[200:], (95, 100, 70), (118, 255, 255)).any()
+    # камера наклонилась на неровности: горизонт в кадре ниже, небо над ним — всё ещё стена
+    tilted = cv2.cvtColor(pipeline.apply(scene(), (0, 0, 0, 0, -0.1, 0)), cv2.COLOR_BGR2HSV)
+    assert abs(float(tilted[190, 320, 1]) - REAL_HSV['sky'][1]) < 10
+
+
 def test_palette_spread_changes_colors_within_bounds():
     spread = (2.0, 12.0, 10.0)
     palette = camera.Palette(REAL_HSV, spread, np.random.default_rng(3))
