@@ -65,6 +65,9 @@ class DetectorConfig:
     # white_max_yellow, у жёлтой не меньше yellow_min_yellow, между ними — не лента
     white_max_yellow: float = 0.35
     yellow_min_yellow: float = 0.50
+    # Белая лента на синеватом асфальте: контраст по (R - B) не меньше этой доли контраста
+    # по яркости. У блика на асфальте его нет. 0 — не проверять (асфальт серый)
+    white_tint: float = 0.0
 
     def validate(self):
         if not (0 <= self.roi_top < self.roi_bottom <= 1
@@ -90,7 +93,8 @@ class DetectorConfig:
             raise ValueError('invalid tape width or ridge scales')
         if not (0 < self.white_contrast <= 255 and 0 < self.yellow_contrast <= 255
                 and 0 <= self.white_relative < 1 and 0 <= self.yellow_relative < 1
-                and 0 <= self.white_max_yellow <= self.yellow_min_yellow <= 10):
+                and 0 <= self.white_max_yellow <= self.yellow_min_yellow <= 10
+                and 0 <= self.white_tint <= 1):
             raise ValueError('invalid tape contrast thresholds')
         for low, high in ((self.yellow_lower, self.yellow_upper),
                           (self.white_lower, self.white_upper)):
@@ -191,6 +195,13 @@ def contrast_masks(image, cfg, top, bottom):
         & (hue >= cfg.yellow_lower[0]) & (hue <= cfg.yellow_upper[0])
     white = (bright >= cfg.white_contrast) & (bright >= cfg.white_relative * value) \
         & (golden <= cfg.white_max_yellow * bright)
+    if cfg.white_tint > 0:
+        # Блик на асфальте — это цвет асфальта плюс свет: он остаётся таким же синеватым,
+        # как асфальт вокруг. Белая краска синевы не имеет: полоса ленты «теплее» асфальта.
+        offset = np.full_like(red, 128)
+        tone = cv2.add(cv2.subtract(red, blue), offset)
+        tone = cv2.subtract(tone, cv2.subtract(blue, red))
+        white &= local(tone, cfg)[0] >= cfg.white_tint * bright
     # кромка: клетка ярче самого тёмного места в радиусе ленты
     edge = (rise >= cfg.white_contrast) & (rise >= cfg.white_relative * value) \
         & (tint <= cfg.white_max_yellow * rise)

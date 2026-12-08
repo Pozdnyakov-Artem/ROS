@@ -217,6 +217,30 @@ def test_hint_keeps_the_tape_when_a_glare_stripe_looks_like_one():
     assert detect(view(lane(floor())), replace(CFG, hint_jump=1.0), hint=0.6).mode == 'pair'
 
 
+def test_glare_on_bluish_asphalt_is_told_from_white_paint():
+    tinted = replace(CFG, white_tint=0.06)
+    ground = floor()
+    tape(ground, WHITE, 0.34, ahead=(0.30, AHEAD))
+    alone = detect(view(ground), tinted)
+    assert alone.mode == 'right'
+    # полоса блика шириной с ленту: к синеватому асфальту прибавился белый свет
+    shine(ground, (0.0, AHEAD), (0.13, 0.17), 110)
+    road = detect(view(ground), tinted)
+    assert road.mode == 'right' and abs(road.error - alone.error) < 0.03
+    assert road.white[pixel(0.4, 0.15)] != 255 and road.white[pixel(0.4, 0.34)] == 255
+    # нейтрально-белая лента и лента под бликом остаются лентой
+    ground = floor()
+    tape(ground, YELLOW, -0.34)
+    tape(ground, (200, 200, 200), 0.34)
+    shine(ground, (0.45, 0.80), (0.20, 0.60), 60)
+    road = detect(view(ground), tinted)
+    assert road.mode == 'pair' and abs(road.error) < 0.03
+    assert road.white[pixel(0.35, 0.34)] == 255 and road.white[pixel(0.60, 0.34)] == 255
+    # тусклый кадр с тёплым светом
+    dim = detect(view(lane(floor()), gain=0.6, balance=(1.08, 1.0, 0.88)), tinted)
+    assert dim.mode == 'pair' and dim.white[pixel(0.4, 0.34)] == 255
+
+
 def test_band_across_the_road_is_not_a_boundary():
     # блик или дальний участок ленты поперёк дороги прямо по курсу: рядом с роботом
     # границы нет, и по одной этой полосе поворачивать нельзя
@@ -235,6 +259,7 @@ def test_contrast_parameters_are_validated():
     for bad in ({'masks': 'auto'}, {'tape_width_m': 0.0}, {'ridge_scale': 1.0},
                 {'thin_scale': 1.0}, {'long_scale': 0.5}, {'white_contrast': 0.0},
                 {'yellow_relative': 1.0}, {'hint_jump': 0.0}, {'hint_keep': 0.6},
+                {'white_tint': 2.0},
                 {'white_max_yellow': 0.6, 'yellow_min_yellow': 0.5}):
         with pytest.raises(ValueError):
             replace(CFG, **bad).validate()
