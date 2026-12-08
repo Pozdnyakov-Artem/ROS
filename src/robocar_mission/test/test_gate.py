@@ -212,13 +212,13 @@ def teal_frame(rows):
     return image
 
 
-def test_teal_fraction():
+def test_zone_fraction():
     cfg = finish.FinishConfig()
-    assert finish.teal_fraction(teal_frame(120), cfg) == pytest.approx(1.0)
-    assert finish.teal_fraction(teal_frame(0), cfg) == 0.0
+    assert finish.zone_fraction(teal_frame(120), cfg) == pytest.approx(1.0)
+    assert finish.zone_fraction(teal_frame(0), cfg) == 0.0
     side = np.full((480, 640, 3), ROAD, np.uint8)
     side[200:480, :150] = TEAL  # зона сбоку, как от шлагбаума
-    assert finish.teal_fraction(side, cfg) == 0.0
+    assert finish.zone_fraction(side, cfg) == 0.0
 
 
 def finish_run(cfg, frames, step=0.1):

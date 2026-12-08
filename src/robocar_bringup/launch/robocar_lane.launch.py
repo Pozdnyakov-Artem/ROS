@@ -26,7 +26,10 @@ def stack(context):
     if use_sim_time == 'auto':
         # runtime на роботе работает по системным часам
         use_sim_time = 'false' if platform == 'robot' else 'true'
-    params = [config, {'use_sim_time': use_sim_time == 'true'}]
+    # калибровка цветов с трассы (tools/calib/fit.py) поверх config
+    calib = LaunchConfiguration('calib').perform(context)
+    params = [config] + ([os.path.expanduser(calib)] if calib else []) \
+        + [{'use_sim_time': use_sim_time == 'true'}]
     disturb = LaunchConfiguration('disturb').perform(context)
     nodes = []
     sensors = []
@@ -77,6 +80,8 @@ def generate_launch_description():
                           'robocar.yaml')
     actions = [
         DeclareLaunchArgument('config', default_value=config),
+        # файл с порогами цветов поверх config (пусто — без него)
+        DeclareLaunchArgument('calib', default_value=''),
         DeclareLaunchArgument('use_sim_time', default_value='auto',
                               choices=['auto', 'true', 'false']),
         DeclareLaunchArgument('sim', default_value='false'),

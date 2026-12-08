@@ -32,7 +32,7 @@ def to_bgr(msg, rows=None):
 
 
 def top_bgr(msg, fraction):
-    return to_bgr(msg, int(fraction * msg.height))
+    return to_bgr(msg, int(math.ceil(fraction * msg.height)))
 
 
 def scan_to_base(msg, laser_x, laser_yaw):
@@ -75,11 +75,8 @@ class MissionNode(Node):
     def __init__(self):
         super().__init__('mission')
         self.mission_cfg = declare_config(self, '', mission.MissionConfig)
-        lc = light.LightConfig()
-        for name in ('top_fraction', 'min_saturation', 'min_value', 'min_pixels'):
-            self.declare_parameter('light_' + name, getattr(lc, name))
-        for name in ('red_hue', 'yellow_hue', 'green_hue'):
-            self.declare_parameter('light_' + name, list(getattr(lc, name)))
+        self.light_cfg = declare_config(self, 'light', light.LightConfig)
+        self.light = light.LightTracker(self.light_cfg)
         self.declare_parameter('start_state', mission.WAIT_GREEN)
         self.declare_parameter('stations', [''])
         # для каждой станции: не раньше пути от старта и не раньше пути после предыдущей, м
@@ -90,12 +87,6 @@ class MissionNode(Node):
         self.declare_parameter('laser_yaw', math.pi)
 
         get = self.get_parameter
-        values = {name: get('light_' + name).value for name in (
-            'top_fraction', 'min_saturation', 'min_value', 'min_pixels')}
-        values.update({name: tuple(get('light_' + name).value)
-                       for name in ('red_hue', 'yellow_hue', 'green_hue')})
-        self.light_cfg = light.LightConfig(**values)
-        self.light_cfg.validate()
         stations = []
         for name in [n for n in get('stations').value if n]:
             if name not in STATIONS:
@@ -117,6 +108,7 @@ class MissionNode(Node):
         self.gyro_bias = 0.0
         self.standing = False
         self.last_light = None
+        self.last_light_note = ''
         self.last_state = None
         self.last_note = ''
         self.create_subscription(Image, '/camera/image_raw', self.on_image,
@@ -151,12 +143,16 @@ class MissionNode(Node):
     def on_image(self, msg):
         try:
             if self.mission.state == mission.WAIT_GREEN:
-                top = top_bgr(msg, self.light_cfg.top_fraction)
-                counts = light.light_counts(top, self.light_cfg)
-                state = light.light_state(counts, self.light_cfg)
-                if state != self.last_light:
-                    self.get_logger().info(f'светофор: {state} {counts}')
+                # декодируем только строки до низа области поиска лампы
+                top = top_bgr(msg, self.light_cfg.roi[3])
+                lamps = light.find_lamps(top, self.light_cfg, msg.height)
+                state = self.light.update(lamps, self.now(), msg.width)
+                if state != self.last_light or self.light.note != self.last_light_note:
+                    seen = ', '.join(f'{lamp.color} ({lamp.x:.0f}, {lamp.y:.0f}) '
+                                     f'{lamp.area} пикс.' for lamp in lamps)
+                    self.get_logger().info(f'светофор: {state} [{seen}] {self.light.note}')
                     self.last_light = state
+                    self.last_light_note = self.light.note
                 self.mission.on_light(state)
                 self.report()
             else:
