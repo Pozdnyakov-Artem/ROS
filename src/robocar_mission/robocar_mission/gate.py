@@ -59,10 +59,11 @@ class GateConfig:
     boom_min_depression: float = 0.026
     boom_max_bearing: float = 0.6
     # предметы выше камеры (блоки стройки, люди, флажок) пересекают горизонт, стрела — нет:
-    # красное, которое непрерывно спускается от tall_rows строк над горизонтом, и красное в
-    # tall_spread столбцах от него (наклонные края) стрелой не считается
+    # красное, которое непрерывно спускается по вертикали мира от tall_rows строк над
+    # горизонтом (в кадре наклонённой камеры вертикали сходятся книзу), и tall_spread
+    # пикселей рядом с ним стрелой не считаются
     tall_rows: int = 2
-    tall_spread: int = 6
+    tall_spread: int = 2
     # красное опущенной стрелы поперёк полосы: шире boom_min_width и не выше boom_max_height м
     boom_min_width: float = 0.12
     boom_max_height: float = 0.08
@@ -79,6 +80,9 @@ class GateConfig:
     # дальность до стрелы по нижней кромке красного, если линию не видно
     boom_bottom: float = 0.042
     line_to_boom: float = 0.39
+    # пока видна опущенная стрела, линией считается только белое не дальше line_boom_tolerance
+    # от места, где её ждём по стреле (полоса блика или складка поперёк полосы — нет)
+    line_boom_tolerance: float = 0.25
     # станция начинается, когда подтверждённая линия ближе start_distance
     # или start_frames кадров подряд видна опущенная стрела
     start_distance: float = 0.8
@@ -102,7 +106,8 @@ class GateConfig:
                     self.boom_max_bearing, self.raised_min_elevation, self.raised_max_bearing,
                     self.boom_min_width, self.boom_max_height, self.confirm_tolerance,
                     self.start_distance, self.approach_speed, self.stop_gap,
-                    self.pass_distance, self.line_to_boom, self.blind_wait, self.rearm_path)
+                    self.pass_distance, self.line_to_boom, self.blind_wait, self.rearm_path,
+                    self.line_boom_tolerance)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('геометрия, скорость и дистанции шлагбаума должны быть > 0')
         if not 0 < self.line_min_fraction <= 1 or not 0 <= self.confirm_share <= 1 \
@@ -256,6 +261,36 @@ class BoomView:
     hidden: object = None
 
 
+FANS = {}
+
+
+def fan_maps(shape, cfg):
+    """Отображения кадр -> «веер» и обратно: в веере вертикали мира идут по столбцам."""
+    height, width = shape[:2]
+    key = (height, width, cfg.camera_pitch, cfg.camera_hfov)
+    if key not in FANS:
+        f = focal(width, cfg)
+        v, u = np.mgrid[0:height, 0:width].astype(np.float32)
+        # вертикали сходятся в точке под кадром; на горизонте масштаб 1
+        vanish = height / 2 + f / math.tan(max(cfg.camera_pitch, 1e-3))
+        horizon = height / 2 - f * math.tan(cfg.camera_pitch)
+        scale = (vanish - v) / (vanish - horizon)
+        FANS[key] = ((width / 2 + (u - width / 2) * scale, v),
+                     (width / 2 + (u - width / 2) / scale, v))
+    return FANS[key]
+
+
+def tall_mask(red, top, cfg):
+    """Красное, непрерывно идущее вниз по вертикали мира от строки top (высокие предметы)."""
+    to_fan, to_image = fan_maps(red.shape, cfg)
+    fan = cv2.remap(red.astype(np.uint8), *to_fan, cv2.INTER_NEAREST)
+    tall = np.zeros_like(fan)
+    tall[top:] = np.cumprod(fan[top:], axis=0)
+    if cfg.tall_spread:
+        tall = cv2.dilate(tall, np.ones((1, 2 * cfg.tall_spread + 1), np.uint8))
+    return cv2.remap(tall, *to_image, cv2.INTER_NEAREST).astype(bool)
+
+
 def sector(width, f, bearing):
     half = f * math.tan(bearing)
     return max(0, int(width / 2 - half)), min(width, int(width / 2 + half) + 1)
@@ -271,12 +306,8 @@ def boom_pixels(image, cfg, hsv=None):
     red = red_mask(image, cfg, hsv)
     # высокие предметы: красное, непрерывно идущее вниз от строки над горизонтом
     top = max(0, int(round(height / 2 - f * math.tan(cfg.camera_pitch))) - cfg.tall_rows)
-    tall = np.cumprod(red[top:], axis=0).astype(np.uint8)
-    if cfg.tall_spread:
-        tall = cv2.dilate(tall, np.ones((1, 2 * cfg.tall_spread + 1), np.uint8))
-    tall = tall[max(row - top, 0):].astype(bool)
-    low = red[row:].copy()
-    low[:tall.shape[0]] &= ~tall
+    tall = tall_mask(red, top, cfg)[row:]
+    low = red[row:] & ~tall
     low[:, :left] = False
     low[:, right:] = False
     view = BoomView(down=int(np.count_nonzero(low)), hidden=tall.any(axis=0))
@@ -348,8 +379,10 @@ class GateStation(Station):
         # путь, на котором передний край дойдёт до ближней кромки линии
         self.line_path = None
         self.boom = None
-        # столбцы кадра, где опущенную стрелу видели последний раз
+        # столбцы кадра, где опущенную стрелу видели последний раз; оценки положения линии
+        # на пути по опущенной стреле: (путь кадра, положение)
         self.boom_cols = None
+        self.boom_marks = []
         self.seen = 0
         self.opened = 0
         self.closed_seen = False
@@ -382,7 +415,10 @@ class GateStation(Station):
         self.marks = [m for m in self.marks if here - m[0] <= keep][-59:] + [(here, spots)]
         # ближе 0.11 м сетка не проверяет кромку, дальше line_max_distance не ищет
         nearest = 0.05 + cfg.line_margin[1]
+        expected = self.boom_line()
         for p in spots:
+            if expected is not None and abs(p - expected) > cfg.line_boom_tolerance:
+                continue
             view = [m for m in self.marks if nearest <= p - m[0] <= cfg.line_max_distance]
             hits = [(m[0], min(m[1], key=lambda q: abs(q - p))) for m in view if m[1]]
             hits = [(h, q) for h, q in hits if abs(q - p) <= tol]
@@ -391,6 +427,12 @@ class GateStation(Station):
             if hits[-1][0] - hits[0][0] >= cfg.confirm_travel - 1e-9:
                 return float(np.median([q for _, q in hits]))
         return None
+
+    def boom_line(self):
+        """Положение линии на пути по последним кадрам с опущенной стрелой или None."""
+        if len(self.boom_marks) < 2:
+            return None
+        return float(np.median([p for _, p in self.boom_marks]))
 
     def look(self, obs):
         """Обработать новый кадр, если он пришёл."""
@@ -401,9 +443,17 @@ class GateStation(Station):
         # кадр снят чуть раньше шага: путь в момент кадра
         lag = 0.0 if obs.image_stamp is None else max(0.0, obs.now - obs.image_stamp)
         here = obs.path - lag * max(0.0, obs.speed)
+        # оценки линии по стреле за последний метр пути
+        self.boom_marks = [m for m in self.boom_marks if here - m[0] <= 1.0][-7:]
+        if by_boom is not None:
+            self.boom_marks.append((here, here + by_boom))
         line = self.confirm(here, lines)
         if line is not None:
             self.confirmed = line
+        expected = self.boom_line()
+        if self.confirmed is not None and expected is not None \
+                and abs(self.confirmed - expected) > self.cfg.line_boom_tolerance:
+            self.confirmed = None  # стрела говорит, что линия не там
         near = self.confirmed is not None \
             and 0.0 < self.confirmed - obs.path <= self.cfg.start_distance
         self.seen = self.seen + 1 if near or self.boom == CLOSED else 0
@@ -416,8 +466,8 @@ class GateStation(Station):
         if self.phase in (None, SEEK, APPROACH):
             if self.confirmed is not None:
                 self.line_path = self.confirmed
-            elif by_boom is not None:
-                self.line_path = here + by_boom  # линии ещё нет: оценка по опущенной стреле
+            elif expected is not None:
+                self.line_path = expected  # линии ещё нет: оценка по опущенной стреле
 
     def should_start(self, obs):
         self.look(obs)
@@ -459,8 +509,14 @@ class GateStation(Station):
                 self.phase = WAIT
                 self.wait_since = obs.now
         elif self.phase == WAIT:
+            expected = self.boom_line()
             if self.opened >= cfg.open_frames:
                 self.phase = PASS
+            elif expected is not None \
+                    and obs.path < expected - cfg.stop_gap - cfg.line_boom_tolerance:
+                # встали не у той линии: стрела ещё далеко — подъезжаем дальше
+                self.phase = APPROACH
+                self.line_path = self.confirmed = None
             elif not self.closed_seen and obs.now - self.wait_since >= cfg.blind_wait:
                 self.rearm(obs)
         elif self.phase == PASS and self.boom == CLOSED:

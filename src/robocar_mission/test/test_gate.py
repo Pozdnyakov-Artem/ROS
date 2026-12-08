@@ -149,6 +149,20 @@ def test_folds_are_not_a_line():
     assert gate.stop_lines(image, CFG) == []
 
 
+def upright(image, left, right, top, bottom, color=RED):
+    """Высокий предмет: столбцы left..right на горизонте, рёбра по вертикалям мира (к низу)."""
+    f = gate.focal(640, CFG)
+    vanish = 240 + f / math.tan(CFG.camera_pitch)
+    horizon = 240 - f * math.tan(CFG.camera_pitch)
+
+    def x(u, v):
+        return 320 + (u - 320) * (vanish - v) / (vanish - horizon)
+    pts = [(x(left, top), top), (x(right, top), top), (x(right, bottom), bottom),
+           (x(left, bottom), bottom)]
+    cv2.fillConvexPoly(image, np.round(np.array(pts) * 16).astype(np.int32), color, shift=4)
+    return image
+
+
 def boom_frame(closed, image=None):
     image = np.full((480, 640, 3), ROAD, np.uint8) if image is None else image
     if closed:
@@ -199,32 +213,23 @@ def test_red_off_the_lane_is_not_a_closed_boom():
 def test_tall_objects_are_not_a_closed_boom(color):
     # блок стройки и человек выше камеры: красное (оранжевое) пересекает горизонт
     image = np.full((480, 640, 3), ROAD, np.uint8)
-    image[170:235, 300:330] = color   # блок 0.2 м на 1.5 м
-    image[90:260, 360:380] = color    # человек
-    view = gate.boom_pixels(image, CFG)
-    assert view.down == 0 and gate.boom_state(view, CFG) != gate.CLOSED
-
-
-def test_slanted_edges_of_tall_block_are_not_a_boom():
-    # вертикальные рёбра блока сбоку кадра наклонены: низ блока шире его части у горизонта
-    image = np.full((480, 640, 3), ROAD, np.uint8)
-    for left in (180, 400):
-        pts = np.array([[left, 150], [left + 40, 150], [left + 46, 232], [left - 6, 232]])
-        cv2.fillConvexPoly(image, pts, RED)
+    upright(image, 300, 330, 170, 235, color)  # блок 0.2 м на 1.5 м
+    upright(image, 360, 380, 90, 260, color)   # человек
+    upright(image, 40, 80, 150, 290, color)    # человек сбоку: рёбра в кадре наклонены
+    upright(image, 560, 600, 170, 250, color)  # блок с другой стороны
     view = gate.boom_pixels(image, CFG)
     assert view.down == 0 and gate.boom_state(view, CFG) != gate.CLOSED
 
 
 def test_person_behind_boom_with_floor_between_keeps_it_closed():
     image = boom_frame(True)
-    image[60:208, 300:340] = RED  # ноги человека за стрелой заканчиваются выше неё в кадре
+    upright(image, 300, 340, 60, 208)  # ноги человека за стрелой кончаются выше неё в кадре
     assert state_of(image) == gate.CLOSED
 
 
 def test_boom_hidden_by_person_is_not_open():
     # человек в красном встал перед опущенной стрелой: её не видно, но она не поднята
-    image = np.full((480, 640, 3), ROAD, np.uint8)
-    image[60:300, 270:390] = RED
+    image = upright(np.full((480, 640, 3), ROAD, np.uint8), 270, 390, 60, 300)
     view = gate.boom_pixels(image, CFG)
     assert gate.boom_state(view, CFG) == gate.OPEN  # без памяти не отличить
     assert gate.boom_state(view, CFG, cols=(280, 380)) is None
@@ -233,14 +238,12 @@ def test_boom_hidden_by_person_is_not_open():
 
 
 def test_person_beside_closed_boom_does_not_hide_it():
-    image = boom_frame(True)
-    image[60:300, 420:450] = RED  # судья в красном у стрелы
+    image = upright(boom_frame(True), 420, 450, 60, 300)  # судья в красном у стрелы
     assert state_of(image) == gate.CLOSED
 
 
 def test_raised_boom_with_person_at_its_foot_opens():
-    image = boom_frame(False)
-    image[150:320, 200:230] = RED  # человек: ноги ниже горизонта, но он выше камеры
+    image = upright(boom_frame(False), 200, 230, 150, 320)  # человек выше камеры
     assert state_of(image) == gate.OPEN
 
 
@@ -375,6 +378,61 @@ def test_glare_nearer_than_line_does_not_move_the_stop():
         run.step((0.3, gate.CLOSED, None), advance=0.01)
     assert run.station.line_path == pytest.approx(10.6)
     assert run.station.phase == gate.APPROACH
+
+
+class TwoLines(gate.GateStation):
+    """Кадр — (путь робота, линии на пути, стрела видна): готовый результат measure()."""
+
+    def measure(self, image):
+        here, spots, boom = image
+        lines = [p - here for p in spots if 0.1 < p - here < CFG.line_max_distance]
+        boom_at = 10.6 + CFG.line_to_boom - here
+        if boom and boom_at < 2.5:
+            return lines, gate.CLOSED, boom_at - CFG.line_to_boom
+        return lines, None, None
+
+
+def drive(station, frames_path, spots, boom=True, speed_step=0.02):
+    """Ехать по шагам station.step, пока не встанет; путь остановки."""
+    t, path = 0.0, frames_path
+    started = False
+    for _ in range(400):
+        t += 0.1
+        obs = mission.Observation(now=t, path=path, lane_linear=0.2, lane_angular=0.0,
+                                  image=(path, spots, boom), image_stamp=t)
+        if not started:
+            started = station.should_start(obs)
+            path += speed_step
+            continue
+        v, _ = station.step(obs)
+        if v == 0.0 and station.phase == gate.WAIT:
+            return path
+        path += speed_step
+    return None
+
+
+def test_glare_stripe_before_line_is_ignored_while_boom_is_seen():
+    # полоса блика поперёк полосы на 0.4 м раньше линии, привязанная к полу (как у складки)
+    stop = drive(TwoLines(CFG), 9.2, [10.2, 10.6])
+    assert stop == pytest.approx(10.6 - CFG.stop_gap, abs=0.03)
+
+
+def test_stopped_at_false_line_moves_on_when_boom_shows_it_is_further():
+    station = TwoLines(CFG)
+    # стрелы не видно (поворот): встаём у полосы блика на 10.0
+    stop = drive(station, 9.2, [10.0], boom=False)
+    assert stop == pytest.approx(10.0 - CFG.stop_gap, abs=0.03)
+    # стрела показалась: линия по ней на 10.6 — подъезжаем к ней
+    t, path = 100.0, stop
+    for _ in range(200):
+        t += 0.1
+        obs = mission.Observation(now=t, path=path, lane_linear=0.2, lane_angular=0.0,
+                                  image=(path, [10.0, 10.6], True), image_stamp=t)
+        v, _ = station.step(obs)
+        if v == 0.0 and station.phase == gate.WAIT and path > stop + 0.1:
+            break
+        path += v * 0.1
+    assert path == pytest.approx(10.6 - CFG.stop_gap, abs=0.03)
 
 
 def test_open_boom_on_approach_means_no_stop():
