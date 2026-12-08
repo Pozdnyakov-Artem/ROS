@@ -97,3 +97,24 @@ Gazebo, помехи на них не влияют.
 ```bash
 python3 tools/autorace_sim/disturb_check.py --seconds 12
 ```
+
+## Детекторы станций по каждому кадру круга
+
+`frame_rec.py` пишет кадры камеры (PNG) с мировой позой из Gazebo, одометрией и состоянием
+стейт-машины; `station_scan.py` прогоняет по записи детекторы шлагбаума (стоп-линия, опущенная
+и поднятая стрела) и начало станций GATE и PARKING и печатает, на каких участках трассы они
+срабатывают, и ошибку дальности до стоп-линии против Gazebo.
+
+```bash
+# круг с записью искажённых кадров (узел помех запущен, стек едет как обычно)
+python3 tools/autorace_sim/frame_rec.py --out /ws/frames/lap1 --seconds 200 \
+  --image /disturbed/camera/image_raw --odom /disturbed/odom &
+LAUNCH_ARGS="disturb:=real" /ws/lap_run.sh lap1 --first left --occupied right
+
+python3 tools/autorace_sim/station_scan.py /ws/frames/lap1 \
+  --config src/robocar_bringup/config/robocar.yaml
+```
+
+Станция после начала заводится заново, поэтому одно место трассы даёт несколько начал подряд.
+Опущенную стрелу видно и с поворота перед прямой парковки, и из шпильки перед шлагбаумом — это
+настоящая стрела; от начала GATE там защищают `station_min_path` и `station_gap`.
