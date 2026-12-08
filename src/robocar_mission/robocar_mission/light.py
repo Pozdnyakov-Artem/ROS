@@ -18,13 +18,16 @@ class LightConfig:
     # слева, на трассе справа); лампа выше камеры, низ — у горизонта (строка 0.41 при наклоне
     # камеры 0.20 рад), иначе далёкая жёлтая лента у горизонта похожа на лампу
     roi: tuple = (0.0, 0.0, 1.0, 0.42)
-    # яркие пиксели пятна; у пересвеченной лампы центр белый, цвет даёт ободок
-    min_value: int = 220
-    # цветные пиксели пятна
-    min_saturation: int = 120
+    # пятно лампы: яркие пиксели цвета одной из ламп (порог с запасом на тёмную экспозицию)
+    # и пересвеченные почти белые (центр лампы, core_value); синие стены и большие окна
+    # отсекаются цветом и размером пятна
+    min_value: int = 140
+    min_saturation: int = 90
+    core_value: int = 235
     red_hue: tuple = (0, 8, 170, 179)
     yellow_hue: tuple = (18, 35)
-    green_hue: tuple = (55, 82)
+    # зелёный светодиод на камере бывает и бирюзовым (холодный баланс белого)
+    green_hue: tuple = (50, 95)
     # доля пикселей своего цвета в пятне
     min_color_fraction: float = 0.4
     # площадь пятна (пиксели кадра 640x480), заполнение рамки и отношение сторон
@@ -54,8 +57,9 @@ class LightConfig:
         for hue in (self.red_hue, self.yellow_hue, self.green_hue):
             if not hue or len(hue) % 2 or not all(0 <= h <= 179 for h in hue):
                 raise ValueError('диапазоны тона задаются парами в 0..179')
-        if not (0 <= self.min_value <= 255 and 0 <= self.min_saturation <= 255):
-            raise ValueError('min_value и min_saturation в 0..255')
+        if not all(0 <= v <= 255 for v in (self.min_value, self.min_saturation,
+                                           self.core_value)):
+            raise ValueError('min_value, min_saturation и core_value в 0..255')
         if not 0 < self.min_color_fraction <= 1 or not 0 < self.min_fill <= 1:
             raise ValueError('min_color_fraction и min_fill в (0, 1]')
         if not 0 < self.min_area < self.max_area or self.max_aspect < 1:
@@ -104,10 +108,11 @@ def find_lamps(image, cfg, height=None):
     scale = width * height / (BASE_WIDTH * BASE_HEIGHT)
     hsv = cv2.cvtColor(part, cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    bright = (v >= cfg.min_value).astype(np.uint8)
-    count, labels, stats, centers = cv2.connectedComponentsWithStats(bright, connectivity=8)
-    colored = s >= cfg.min_saturation
+    colored = (s >= cfg.min_saturation) & (v >= cfg.min_value)
     masks = {name: colored & hue_mask(h, getattr(cfg, name + '_hue')) for name in COLORS}
+    spot = masks['red'] | masks['yellow'] | masks['green'] | (v >= cfg.core_value)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(spot.astype(np.uint8),
+                                                                    connectivity=8)
     lamps = []
     for i in range(1, count):
         bx, by, bw, bh, area = stats[i]

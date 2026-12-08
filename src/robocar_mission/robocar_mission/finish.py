@@ -15,9 +15,13 @@ class FinishConfig:
     camera_height: float = 0.103
     camera_pitch: float = 0.20
     camera_hfov: float = 2.0071286
-    # клетчатая полоса поперёк дороги (финишный створ — её середина): белые клетки
-    white_min_value: int = 170
-    white_max_saturation: int = 70
+    # клетчатая полоса поперёк дороги (финишный створ — её середина): белые клетки — светлее
+    # середины между самым тёмным и самым светлым на своей строке (свет в комнате меняется),
+    # не темнее white_min_value и не насыщеннее white_max_saturation; на строке с клетками
+    # разница светлого и тёмного не меньше min_contrast
+    white_min_value: int = 90
+    white_max_saturation: int = 110
+    min_contrast: int = 40
     # где искать: дальность от камеры по полу, м; полуширина просмотра поперёк, м
     checker_near: float = 0.06
     checker_far: float = 0.40
@@ -58,6 +62,8 @@ class FinishConfig:
         if any(len(b) != 3 for b in bounds) or not all(
                 0 <= lo <= hi <= top for lo, hi, top in zip(*bounds, (179, 255, 255))):
             raise ValueError('zone_lower/zone_upper — HSV, H 0..179, S и V 0..255')
+        if not 0 <= self.min_contrast <= 255:
+            raise ValueError('min_contrast в 0..255')
         if not (0 <= self.roi_top < 1 and 0 <= self.roi_left < self.roi_right <= 1):
             raise ValueError('окно зоны вне кадра')
         if not 0 < self.zone_fraction <= 1 or min(self.zone_frames, self.checker_frames) < 1:
@@ -114,14 +120,28 @@ def checker_grid(shape, cfg, step=0.005, lateral_step=0.01):
 
 
 def white_mask(bgr, cfg):
+    """Светлые ненасыщенные пиксели (без сравнения со строкой)."""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     return (hsv[..., 1] <= cfg.white_max_saturation) & (hsv[..., 2] >= cfg.white_min_value)
 
 
+def checker_white(image, cfg, grid):
+    """Белые клетки в точках сетки: светлее середины своей строки (наклон, дальность)."""
+    _, rows, cols, seen = grid
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    v = hsv[..., 2][rows, cols].astype(np.int16)
+    s = hsv[..., 1][rows, cols]
+    low = np.where(seen, v, 255).min(axis=2, keepdims=True)
+    high = np.where(seen, v, 0).max(axis=2, keepdims=True)
+    return seen & (2 * v > low + high) & (high - low >= cfg.min_contrast) \
+        & (v >= cfg.white_min_value) & (s <= cfg.white_max_saturation)
+
+
 def checker_distance(image, cfg, grid=None):
     """Дальность от камеры до ближнего края клетчатой полосы по полу, м, или None."""
-    dist, rows, cols, seen = grid if grid is not None else checker_grid(image.shape, cfg)
-    white = white_mask(image, cfg)[rows, cols] & seen
+    grid = grid if grid is not None else checker_grid(image.shape, cfg)
+    dist, _, _, seen = grid
+    white = checker_white(image, cfg, grid)
     step = dist[1] - dist[0] if len(dist) > 1 else 1.0
     lo = max(1, int(round(cfg.square_length[0] / step)))
     hi = max(lo, int(round(cfg.square_length[1] / step)))

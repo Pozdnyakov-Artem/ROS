@@ -74,11 +74,13 @@ mission:
     # правый край, низ); в симуляторе он слева, на трассе справа; низ области — у горизонта
     light:
       roi: [0.0, 0.0, 1.0, 0.42]
-      min_value: 220
-      min_saturation: 120
+      # пятно: яркие пиксели цвета лампы и пересвеченный центр (V >= core_value)
+      min_value: 140
+      min_saturation: 90
+      core_value: 235
       red_hue: [0, 8, 170, 179]
       yellow_hue: [18, 35]
-      green_hue: [55, 82]
+      green_hue: [50, 95]
       min_color_fraction: 0.4
       # площадь пятна в пикселях кадра 640x480 (в симуляторе лампа 7x7, около 33 пикселей)
       min_area: 6.0
@@ -183,9 +185,12 @@ mission:
       camera_height: 0.103
       camera_pitch: 0.20
       camera_hfov: 2.0071286
-      # белые клетки (калибровка: tools/calib)
-      white_min_value: 170
-      white_max_saturation: 70
+      # белые клетки: светлее середины своей строки, не темнее white_min_value, не насыщеннее
+      # white_max_saturation, разница светлого и тёмного на строке не меньше min_contrast
+      # (калибровка: tools/calib)
+      white_min_value: 90
+      white_max_saturation: 110
+      min_contrast: 40
       checker_near: 0.06
       checker_far: 0.40
       checker_half_width: 0.16
