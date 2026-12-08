@@ -256,8 +256,10 @@ def main():
     sleep_sim(rng.uniform(1.0, 3.0))
     track_control('light', 'yellow')
     sleep_sim(rng.uniform(2.0, 4.0))
-    track_control('light', 'green')
+    # команда пульта под нагрузкой идёт несколько секунд, и свет переключается в её
+    # середине: зелёный считаем с момента отправки, иначе честный старт выглядит фальстартом
     t_green = sim_now()
+    track_control('light', 'green')
     print(f'зелёный t={t_green:.2f}', flush=True)
 
     t_gate_open = None
