@@ -77,7 +77,8 @@ R6_ACCEL = (0.25, 0.75)
 
 
 def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1.0,
-        lane_seen=True, limit=80.0, boxes=None, noise=0.008, accel=None, lane_speed=0.09):
+        lane_seen=True, limit=80.0, boxes=None, noise=0.008, accel=None, lane_speed=0.09,
+        limits=None):
     """Заезд по стройке в простой модели: унициклом управляет станция, лидар с шумом."""
     rng = np.random.default_rng(seed)
     boxes = boxes_of(side, extra) if boxes is None else boxes
@@ -123,6 +124,9 @@ def run(side, start=(-1.0, 0.33, -0.55), seed=0, cfg=CFG, extra=(), odom_scale=1
                 command = (obs.lane_linear, obs.lane_angular)
         if release is not None and t - release > 0.8:
             break
+        if limits is not None:
+            # runtime режет команду по своим пределам скорости
+            command = tuple(max(-top, min(top, value)) for value, top in zip(command, limits))
         if accel is None:
             ramped = command
         elif tick % 10 == 0:
@@ -507,6 +511,19 @@ def test_drives_around_blocks_with_slow_drive_acceleration(side, start):
     assert out['wheel'] < 0.30
     x, y, th, rate = out['released']
     assert abs(y) < 0.015 and abs(th) < 0.06 and abs(rate) < 0.15
+
+
+def test_drives_around_blocks_within_r6_speed_limits():
+    # пределы runtime r6 (0.1 м/с, 0.3 рад/с): станция, которой задан max_angular 0.3,
+    # сама едет медленнее в вершинах змейки и не просит больше, чем даст привод
+    cfg = ConstructionConfig(max_angular=0.3, min_speed=0.02)
+    for side in (1, -1):
+        out = run(side, start=(-1.1, 0.0, 0.0), seed=5, cfg=cfg, accel=R6_ACCEL,
+                  limits=(0.1, 0.3), limit=200.0)
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.06
+        assert out['gate'] > 0.45
+        assert out['turn'] <= 0.3
 
 
 @pytest.mark.parametrize('seed', range(4))
