@@ -331,6 +331,17 @@ def test_glare_drifting_slower_than_robot_is_not_confirmed():
         assert not run.start((0.6 - 0.003 * i, None, None), advance=0.03)
 
 
+def test_line_seen_while_turning_is_not_confirmed():
+    # в повороте шпильки поперёк курса ложится полоса блика, привязанная к полу
+    run = Run(FakeGate(CFG))
+    for i in range(10):
+        run.path += 0.03
+        obs = run.obs((0.9 - run.path, None, None))
+        obs.yaw = 0.06 * i
+        assert not run.station.should_start(obs)
+    assert run.station.confirmed is None
+
+
 def test_line_seen_from_standstill_is_not_confirmed():
     run = Run(FakeGate(CFG))
     for _ in range(10):

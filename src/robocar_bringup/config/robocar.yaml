@@ -176,6 +176,8 @@ mission:
       confirm_tolerance: 0.04
       confirm_travel: 0.08
       confirm_share: 0.6
+      # и курс за это время менялся не больше чем на 0.12 рад (линия стоит на прямой)
+      confirm_max_turn: 0.12
       red_hue: [0, 8, 170, 179]
       red_min_saturation: 100
       red_min_value: 60

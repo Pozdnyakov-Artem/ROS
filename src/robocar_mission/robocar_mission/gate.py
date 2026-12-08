@@ -50,6 +50,9 @@ class GateConfig:
     confirm_tolerance: float = 0.04
     confirm_travel: float = 0.08
     confirm_share: float = 0.6
+    # стоп-линия стоит на прямой: пока её подтверждаем, курс меняется не больше чем на
+    # confirm_max_turn рад (в повороте поперёк курса ложатся ленты, полосы бликов и складки)
+    confirm_max_turn: float = 0.12
     # красные полосы и флажок стрелы
     red_hue: tuple = (0, 8, 170, 179)
     red_min_saturation: int = 100
@@ -109,7 +112,7 @@ class GateConfig:
                     self.boom_min_width, self.boom_max_height, self.confirm_tolerance,
                     self.start_distance, self.approach_speed, self.stop_gap,
                     self.pass_distance, self.line_to_boom, self.blind_wait, self.rearm_path,
-                    self.line_boom_tolerance)
+                    self.line_boom_tolerance, self.confirm_max_turn)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('геометрия, скорость и дистанции шлагбаума должны быть > 0')
         if not 0 < self.line_min_fraction <= 1 or not 0 <= self.confirm_share <= 1 \
@@ -412,14 +415,14 @@ class GateStation(Station):
             by_boom = boom_line_distance(view.bottom, image.shape[0], image.shape[1], self.cfg)
         return lines, state, by_boom
 
-    def confirm(self, here, lines):
+    def confirm(self, here, lines, yaw=0.0):
         """Запомнить линии кадра; положение подтверждённой линии на пути или None."""
         cfg = self.cfg
         tol = cfg.confirm_tolerance
         spots = [here + d for d in lines
                  if self.ignored is None or abs(here + d - self.ignored) > 2 * tol]
         keep = 4 * max(cfg.confirm_travel, 0.05)
-        self.marks = [m for m in self.marks if here - m[0] <= keep][-59:] + [(here, spots)]
+        self.marks = [m for m in self.marks if here - m[0] <= keep][-59:] + [(here, spots, yaw)]
         # ближе 0.11 м сетка не проверяет кромку, дальше line_max_distance не ищет
         nearest = 0.05 + cfg.line_margin[1]
         expected = self.boom_line()
@@ -427,12 +430,15 @@ class GateStation(Station):
             if expected is not None and abs(p - expected) > cfg.line_boom_tolerance:
                 continue
             view = [m for m in self.marks if nearest <= p - m[0] <= cfg.line_max_distance]
-            hits = [(m[0], min(m[1], key=lambda q: abs(q - p))) for m in view if m[1]]
-            hits = [(h, q) for h, q in hits if abs(q - p) <= tol]
+            hits = [(m[0], min(m[1], key=lambda q: abs(q - p)), m[2]) for m in view if m[1]]
+            hits = [hit for hit in hits if abs(hit[1] - p) <= tol]
             if len(hits) < max(cfg.confirm_frames, cfg.confirm_share * len(view)):
                 continue
+            turn = [math.atan2(math.sin(hit[2] - yaw), math.cos(hit[2] - yaw)) for hit in hits]
+            if max(turn) - min(turn) > cfg.confirm_max_turn:
+                continue
             if hits[-1][0] - hits[0][0] >= cfg.confirm_travel - 1e-9:
-                return float(np.median([q for _, q in hits]))
+                return float(np.median([hit[1] for hit in hits]))
         return None
 
     def boom_line(self):
@@ -454,7 +460,7 @@ class GateStation(Station):
         self.boom_marks = [m for m in self.boom_marks if here - m[0] <= 1.0][-7:]
         if by_boom is not None:
             self.boom_marks.append((here, here + by_boom))
-        line = self.confirm(here, lines)
+        line = self.confirm(here, lines, obs.yaw)
         if line is not None:
             self.confirmed = line
         expected = self.boom_line()
