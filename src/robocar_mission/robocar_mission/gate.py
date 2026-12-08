@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 from robocar_mission.mission import Station
 
+SEEK = 'seek'
 APPROACH = 'approach'
 WAIT = 'wait'
 PASS = 'pass'
@@ -20,15 +21,35 @@ class GateConfig:
     camera_height: float = 0.103
     camera_pitch: float = 0.20
     camera_hfov: float = 2.0071286
-    # белая разметка
-    white_min_value: int = 200
+    # белая разметка: почти без цвета и ярче асфальта перед роботом (нижний квартиль яркости
+    # точек пола) на white_contrast, но не темнее white_min_value: порог следует за светом
+    white_min_value: int = 90
     white_max_saturation: int = 60
-    # стоп-линия: на одной дальности белая почти вся полоса шириной 2 * line_half_width
-    # (надпись «СТОП» и продольные ленты так не выглядят)
+    white_contrast: int = 50
+    # стоп-линия: на одной прямой поперёк курса (наклон до line_max_angle рад) белое закрывает
+    # почти всю полосу шириной 2 * line_half_width, толщина как у линии разметки
+    # (надпись «СТОП», продольные ленты, пятна и волны бликов так не выглядят)
     line_half_width: float = 0.12
     line_min_fraction: float = 0.7
+    line_min_thickness: float = 0.015
     line_max_thickness: float = 0.10
     line_max_distance: float = 0.95
+    line_max_angle: float = 0.2
+    line_angle_step: float = 0.05
+    # кромки резкие: пол в line_margin м до и после линии темнее её на edge_contrast, а
+    # перепад между соседними строками кадра у обеих кромок — не меньше edge_sharpness этой
+    # разницы (у пятна блика или размытого отражения окна яркость спадает плавно)
+    line_margin: tuple = (0.02, 0.06)
+    edge_contrast: int = 40
+    edge_sharpness: float = 0.25
+    # линия принята, когда confirm_frames кадров показали её в одном месте трассы (путь
+    # плюс дальность, разброс до confirm_tolerance), робот за них проехал confirm_travel и
+    # линия нашлась хотя бы в confirm_share кадров, где была в поле зрения: блик от окна
+    # или лампы едет вместе с роботом, а два разных блика в одном месте — случайность
+    confirm_frames: int = 3
+    confirm_tolerance: float = 0.04
+    confirm_travel: float = 0.08
+    confirm_share: float = 0.6
     # красные полосы и флажок стрелы
     red_hue: tuple = (0, 8, 170, 179)
     red_min_saturation: int = 100
@@ -37,16 +58,29 @@ class GateConfig:
     # хотя бы на boom_min_depression рад и не дальше boom_max_bearing рад от оси
     boom_min_depression: float = 0.026
     boom_max_bearing: float = 0.6
-    # поднятая стрела (до 0.41 м) — красное выше горизонта на raised_min_elevation рад;
-    # флажок опущенной стрелы (0.17 м) так высоко не виден
+    # предметы выше камеры (блоки стройки, люди, флажок) пересекают горизонт, стрела — нет:
+    # красное, которое непрерывно спускается от tall_rows строк над горизонтом, и красное в
+    # tall_spread столбцах от него (наклонные края) стрелой не считается
+    tall_rows: int = 2
+    tall_spread: int = 6
+    # красное опущенной стрелы поперёк полосы: шире boom_min_width и не выше boom_max_height м
+    boom_min_width: float = 0.12
+    boom_max_height: float = 0.08
+    # поднятая стрела (до 0.41 м) — красное выше горизонта на raised_min_elevation рад
+    # и не дальше raised_max_bearing рад от оси; флажок опущенной стрелы так высоко не виден
     raised_min_elevation: float = 0.17
+    raised_max_bearing: float = 0.7
     closed_pixels: int = 30
     open_pixels: int = 3
     raised_pixels: int = 20
+    # стрела не поднята, а закрыта высоким предметом перед ней, если он закрывает больше
+    # hidden_share столбцов, где её видели опущенной
+    hidden_share: float = 0.3
     # дальность до стрелы по нижней кромке красного, если линию не видно
     boom_bottom: float = 0.042
     line_to_boom: float = 0.39
-    # станция начинается, когда линия ближе start_distance или видна опущенная стрела
+    # станция начинается, когда подтверждённая линия ближе start_distance
+    # или start_frames кадров подряд видна опущенная стрела
     start_distance: float = 0.8
     start_frames: int = 2
     approach_speed: float = 0.08
@@ -56,25 +90,40 @@ class GateConfig:
     open_frames: int = 5
     # проезд закончен, когда передний край ушёл за линию на pass_distance
     pass_distance: float = 0.8
+    # стоим у линии, а опущенной стрелы с начала станции не было: через blind_wait с едем
+    # дальше (это была не стоп-линия, или стрелу не различить, а судья её уже поднял) и
+    # ищем шлагбаум ещё rearm_path м
+    blind_wait: float = 6.0
+    rearm_path: float = 3.0
 
     def validate(self):
         positive = (self.camera_height, self.camera_hfov, self.line_half_width,
-                    self.line_max_thickness, self.line_max_distance, self.boom_max_bearing,
-                    self.raised_min_elevation,
+                    self.line_max_thickness, self.line_max_distance, self.line_angle_step,
+                    self.boom_max_bearing, self.raised_min_elevation, self.raised_max_bearing,
+                    self.boom_min_width, self.boom_max_height, self.confirm_tolerance,
                     self.start_distance, self.approach_speed, self.stop_gap,
-                    self.pass_distance, self.line_to_boom)
+                    self.pass_distance, self.line_to_boom, self.blind_wait, self.rearm_path)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('геометрия, скорость и дистанции шлагбаума должны быть > 0')
-        if not 0 < self.line_min_fraction <= 1:
-            raise ValueError('line_min_fraction вне (0, 1]')
+        if not 0 < self.line_min_fraction <= 1 or not 0 <= self.confirm_share <= 1 \
+                or not 0 <= self.edge_sharpness <= 1 or not 0 <= self.hidden_share <= 1:
+            raise ValueError('доли line_min_fraction, confirm_share, edge_sharpness, hidden_share '
+                             'вне [0, 1]')
+        if not 0 <= self.line_min_thickness < self.line_max_thickness:
+            raise ValueError('нужно 0 <= line_min_thickness < line_max_thickness')
+        if not 0 <= self.line_max_angle < 1.0:
+            raise ValueError('line_max_angle вне [0, 1) рад')
+        if len(self.line_margin) != 2 or not 0 < self.line_margin[0] < self.line_margin[1]:
+            raise ValueError('line_margin — пара 0 < ближняя < дальняя')
         if not 0 <= self.boom_bottom < self.camera_height:
             raise ValueError('boom_bottom должен быть ниже камеры')
         if not self.stop_gap < self.start_distance <= self.line_max_distance:
             raise ValueError('нужно stop_gap < start_distance <= line_max_distance')
         if len(self.red_hue) % 2 or not all(0 <= h <= 179 for h in self.red_hue):
             raise ValueError('red_hue задаётся парами в 0..179')
-        if min(self.start_frames, self.open_frames) < 1:
-            raise ValueError('число кадров должно быть не меньше 1')
+        if min(self.start_frames, self.open_frames, self.confirm_frames) < 1 \
+                or self.confirm_travel < 0 or min(self.tall_rows, self.tall_spread) < 0:
+            raise ValueError('число кадров должно быть не меньше 1, путь и строки — не меньше 0')
         if not 0 <= self.open_pixels < self.closed_pixels:
             raise ValueError('нужно 0 <= open_pixels < closed_pixels')
 
@@ -83,52 +132,109 @@ def focal(width, cfg):
     return width / 2 / math.tan(cfg.camera_hfov / 2)
 
 
+def tilts(cfg):
+    """Наклоны линии к перпендикуляру курса, которые проверяются, рад (0 — посередине)."""
+    n = int(math.floor(cfg.line_max_angle / cfg.line_angle_step + 1e-9))
+    return np.arange(-n, n + 1) * cfg.line_angle_step
+
+
 def ground_grid(shape, cfg, step=0.01, lateral_points=25):
-    """Пиксели точек пола: дальности от камеры и (строки, столбцы, видимость) сетки."""
+    """Точки пола поперёк курса при каждом наклоне: дальности, наклоны, строки, столбцы, вид."""
     height, width = shape[:2]
     f = focal(width, cfg)
-    dist = np.arange(0.05, cfg.line_max_distance + 1e-9, step)
+    far = cfg.line_max_distance + cfg.line_max_thickness + cfg.line_margin[1]
+    dist = np.arange(0.05, far + 1e-9, step)
     lat = np.linspace(-cfg.line_half_width, cfg.line_half_width, lateral_points)
-    d, la = np.meshgrid(dist, lat, indexing='ij')
+    angles = tilts(cfg)
+    # точка на линии с дальностью d на оси и наклоном a: вперёд d + lat * tan(a)
+    fwd = dist[None, :, None] + lat[None, None, :] * np.tan(angles)[:, None, None]
+    la = np.broadcast_to(lat, fwd.shape)
     c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
-    depth = c * d + s * cfg.camera_height
+    depth = c * fwd + s * cfg.camera_height
     u = width / 2 + f * la / depth
-    v = height / 2 + f * (c * cfg.camera_height - s * d) / depth
+    v = height / 2 + f * (c * cfg.camera_height - s * fwd) / depth
     cols, rows = np.floor(u).astype(int), np.floor(v).astype(int)
     seen = (cols >= 0) & (cols < width) & (rows >= 0) & (rows < height)
-    return dist, np.clip(rows, 0, height - 1), np.clip(cols, 0, width - 1), seen
+    return dist, angles, np.clip(rows, 0, height - 1), np.clip(cols, 0, width - 1), seen
 
 
-def white_mask(bgr, cfg):
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    return (hsv[..., 1] <= cfg.white_max_saturation) & (hsv[..., 2] >= cfg.white_min_value)
+def runs(flags):
+    """Отрезки [i, j) подряд идущих True."""
+    edges = np.flatnonzero(np.diff(np.r_[0, flags.astype(np.int8), 0]))
+    return list(zip(edges[::2], edges[1::2]))
+
+
+def edge_step(value, inner, outer, cols):
+    """Наибольший перепад яркости между соседними строками от строки inner до outer (±1)."""
+    lo, hi = np.minimum(inner, outer) - 1, np.maximum(inner, outer) + 1
+    rows = lo[None, :] + np.arange(int((hi - lo).max()) + 1)[:, None]
+    inside = rows <= hi[None, :]
+    profile = value[np.clip(rows, 0, value.shape[0] - 1), cols[None, :]].astype(int)
+    steps = np.abs(np.diff(profile, axis=0))
+    steps[~inside[1:]] = 0
+    return steps.max(axis=0)
+
+
+def stop_lines(image, cfg, grid=None, hsv=None):
+    """Стоп-линии в кадре, ближние первыми: [(дальность от камеры до ближней кромки, наклон)]."""
+    dist, angles, rows, cols, seen = grid if grid is not None else ground_grid(image.shape, cfg)
+    if hsv is None:
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    value = hsv[..., 2][rows, cols].astype(int)
+    sat = hsv[..., 1][rows, cols]
+    # уровень асфальта — нижний квартиль яркости пола перед роботом (линия занимает мало)
+    mid = len(angles) // 2
+    level = np.percentile(value[mid][seen[mid]], 25) if seen[mid].any() else 0.0
+    white = seen & (sat <= cfg.white_max_saturation) \
+        & (value >= max(cfg.white_min_value, level + cfg.white_contrast))
+    # на дальностях, где сетка вне кадра, линии быть не может
+    full = seen.all(axis=2)
+    cover = white.mean(axis=2)
+    step = dist[1] - dist[0]
+    near = int(round(cfg.line_margin[0] / step))
+    far = int(round(cfg.line_margin[1] / step))
+    found = []
+    for a in range(len(angles)):
+        for i, j in runs(full[a] & (cover[a] >= cfg.line_min_fraction)):
+            if dist[i] > cfg.line_max_distance + 1e-9:
+                break
+            thick = (j - i) * step
+            if not cfg.line_min_thickness - 1e-9 <= thick <= cfg.line_max_thickness + 1e-9:
+                continue
+            if i - far < 0 or j - 1 + far >= len(dist) or not full[a, i - far:j + far].all():
+                continue
+            body = value[a, i:j][white[a, i:j]]
+            ground = max(np.median(value[a, i - far:i - near + 1]),
+                         np.median(value[a, j - 1 + near:j + far]))
+            if np.median(body) - ground < cfg.edge_contrast:
+                continue
+            # перепад на ближней кромке (между точками i - 1 и i) и на дальней (j - 1 и j)
+            # против полной разницы яркости линии и пола рядом
+            steps = np.minimum(edge_step(hsv[..., 2], rows[a, i], rows[a, i - 1], cols[a, i]),
+                               edge_step(hsv[..., 2], rows[a, j - 1], rows[a, j], cols[a, j - 1]))
+            if np.median(steps) >= cfg.edge_sharpness * (np.percentile(body, 90) - ground):
+                found.append((float(dist[i]), float(angles[a]), float(cover[a, i:j].mean())))
+    # одна линия проходит при соседних наклонах: из близких по дальности — лучше закрытая
+    found.sort()
+    lines = []
+    for d, a, c in found:
+        if lines and d - lines[-1][0] <= cfg.line_max_thickness:
+            if c > lines[-1][2]:
+                lines[-1] = (lines[-1][0], a, c)
+            continue
+        lines.append((d, a, c))
+    return [(d, a) for d, a, _ in lines]
 
 
 def stop_line_distance(image, cfg, grid=None):
-    """Дальность от камеры до ближней кромки стоп-линии, м, или None."""
-    dist, rows, cols, seen = grid if grid is not None else ground_grid(image.shape, cfg)
-    white = white_mask(image[rows, cols], cfg) & seen
-    # на дальностях, где сетка вне кадра, линии быть не может
-    full = seen.all(axis=1)
-    line = full & (white.mean(axis=1) >= cfg.line_min_fraction)
-    step = dist[1] - dist[0]
-    i = 0
-    while i < len(line):
-        if not line[i]:
-            i += 1
-            continue
-        j = i
-        while j < len(line) and line[j]:
-            j += 1
-        # слишком толстое белое пятно — не линия (линия 4 см)
-        if (j - i) * step <= cfg.line_max_thickness + 1e-9:
-            return float(dist[i])
-        i = j
-    return None
+    """Дальность от камеры до ближней кромки ближней стоп-линии, м, или None."""
+    lines = stop_lines(image, cfg, grid)
+    return lines[0][0] if lines else None
 
 
-def red_mask(bgr, cfg):
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+def red_mask(bgr, cfg, hsv=None):
+    if hsv is None:
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h = hsv[..., 0]
     hue = np.zeros(h.shape, bool)
     for lo, hi in zip(cfg.red_hue[::2], cfg.red_hue[1::2]):
@@ -136,39 +242,90 @@ def red_mask(bgr, cfg):
     return hue & (hsv[..., 1] >= cfg.red_min_saturation) & (hsv[..., 2] >= cfg.red_min_value)
 
 
-def boom_pixels(image, cfg):
-    """Красное опущенной стрелы (внизу перед роботом), поднятой (высоко) и нижняя строка."""
+@dataclass
+class BoomView:
+    """Красное в кадре: опущенная стрела (пикселей, нижняя строка, ширина, высота), поднятая."""
+
+    down: int = 0
+    up: int = 0
+    bottom: int = None
+    width: float = 0.0
+    height: float = 0.0
+    # столбцы кадра, где красное стрелы, и столбцы, закрытые высоким красным внизу кадра
+    cols: tuple = None
+    hidden: object = None
+
+
+def sector(width, f, bearing):
+    half = f * math.tan(bearing)
+    return max(0, int(width / 2 - half)), min(width, int(width / 2 + half) + 1)
+
+
+def boom_pixels(image, cfg, hsv=None):
+    """Красное опущенной стрелы (внизу перед роботом) и поднятой (высоко), BoomView."""
     height, width = image.shape[:2]
     f = focal(width, cfg)
     row = int(math.ceil(height / 2 + f * math.tan(cfg.boom_min_depression - cfg.camera_pitch)))
     row = min(max(row, 0), height)
-    half = f * math.tan(cfg.boom_max_bearing)
-    left, right = max(0, int(width / 2 - half)), min(width, int(width / 2 + half) + 1)
+    left, right = sector(width, f, cfg.boom_max_bearing)
+    red = red_mask(image, cfg, hsv)
+    # высокие предметы: красное, непрерывно идущее вниз от строки над горизонтом
+    top = max(0, int(round(height / 2 - f * math.tan(cfg.camera_pitch))) - cfg.tall_rows)
+    tall = np.cumprod(red[top:], axis=0).astype(np.uint8)
+    if cfg.tall_spread:
+        tall = cv2.dilate(tall, np.ones((1, 2 * cfg.tall_spread + 1), np.uint8))
+    tall = tall[max(row - top, 0):].astype(bool)
+    low = red[row:].copy()
+    low[:tall.shape[0]] &= ~tall
+    low[:, :left] = False
+    low[:, right:] = False
+    view = BoomView(down=int(np.count_nonzero(low)), hidden=tall.any(axis=0))
     high = int(height / 2 - f * math.tan(cfg.raised_min_elevation + cfg.camera_pitch))
-    red = red_mask(image, cfg)
-    low = red[row:, left:right]
-    down = int(np.count_nonzero(low))
-    up = int(np.count_nonzero(red[:max(high, 0)]))
-    bottom = row + int(np.nonzero(low.any(axis=1))[0][-1]) if down else None
-    return down, up, bottom
+    up_left, up_right = sector(width, f, cfg.raised_max_bearing)
+    view.up = int(np.count_nonzero(red[:max(high, 0), up_left:up_right]))
+    if view.down:
+        lines = np.flatnonzero(low.any(axis=1))
+        view.bottom = row + int(lines[-1])
+        ahead = boom_distance(view.bottom, height, width, cfg)
+        if ahead is not None:
+            cols = np.flatnonzero(low.any(axis=0))
+            view.cols = (int(cols[0]), int(cols[-1]) + 1)
+            c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
+            depth = c * ahead + s * (cfg.camera_height - cfg.boom_bottom)
+            view.width = (cols[-1] - cols[0] + 1) * depth / f
+            top_angle = cfg.camera_pitch + math.atan((row + int(lines[0]) + 0.5 - height / 2) / f)
+            view.height = cfg.camera_height - ahead * math.tan(top_angle) - cfg.boom_bottom
+    return view
 
 
-def boom_state(down, up, cfg):
+def boom_state(view, cfg, cols=None):
     """Положение стрелы: 'closed', 'open' или None, если по кадру не понять."""
-    if down >= cfg.closed_pixels:
+    # cols — столбцы, где стрелу последний раз видели опущенной: если их закрыл высокий
+    # красный предмет (человек перед стрелой), её исчезновение ещё не значит, что её подняли
+    if view.down >= cfg.closed_pixels and view.width >= cfg.boom_min_width \
+            and view.height <= cfg.boom_max_height:
         return CLOSED
-    if down <= cfg.open_pixels and up >= cfg.raised_pixels:
+    if view.down <= cfg.open_pixels and view.up >= cfg.raised_pixels:
+        if cols is not None and view.hidden is not None \
+                and view.hidden[cols[0]:cols[1]].mean() > cfg.hidden_share:
+            return None
         return OPEN
     return None
 
 
-def boom_line_distance(bottom, height, width, cfg):
-    """Дальность до стоп-линии по нижней строке красного опущенной стрелы."""
+def boom_distance(bottom, height, width, cfg):
+    """Дальность от камеры до стрелы по нижней строке её красного, м, или None."""
     f = focal(width, cfg)
     depression = cfg.camera_pitch + math.atan((bottom + 0.5 - height / 2) / f)
     if depression <= 0:
         return None
-    return (cfg.camera_height - cfg.boom_bottom) / math.tan(depression) - cfg.line_to_boom
+    return (cfg.camera_height - cfg.boom_bottom) / math.tan(depression)
+
+
+def boom_line_distance(bottom, height, width, cfg):
+    """Дальность до стоп-линии по нижней строке красного опущенной стрелы."""
+    ahead = boom_distance(bottom, height, width, cfg)
+    return None if ahead is None else ahead - cfg.line_to_boom
 
 
 class GateStation(Station):
@@ -183,69 +340,136 @@ class GateStation(Station):
         self.grid = None
         self.grid_shape = None
         self.stamp = None
-        # путь по одометрии, на котором передний край дойдёт до ближней кромки линии
+        # последние кадры: (путь в момент кадра, положения найденных линий на пути)
+        self.marks = []
+        # подтверждённая линия на пути; линия, у которой стрелы не оказалось
+        self.confirmed = None
+        self.ignored = None
+        # путь, на котором передний край дойдёт до ближней кромки линии
         self.line_path = None
-        self.line_seen = False
         self.boom = None
+        # столбцы кадра, где опущенную стрелу видели последний раз
+        self.boom_cols = None
         self.seen = 0
         self.opened = 0
+        self.closed_seen = False
+        self.wait_since = None
+        self.seek_from = None
         self.note = ''
 
     def measure(self, image):
-        """(дальность до линии или None, состояние стрелы, дальность до линии по стреле)."""
+        """(дальности до линий, ближние первыми; положение стрелы; дальность до линии по ней)."""
         if self.grid_shape != image.shape[:2]:
             self.grid = ground_grid(image.shape, self.cfg)
             self.grid_shape = image.shape[:2]
-        line = stop_line_distance(image, self.cfg, self.grid)
-        down, up, bottom = boom_pixels(image, self.cfg)
-        state = boom_state(down, up, self.cfg)
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        lines = [d for d, _ in stop_lines(image, self.cfg, self.grid, hsv)]
+        view = boom_pixels(image, self.cfg, hsv)
+        state = boom_state(view, self.cfg, self.boom_cols)
         by_boom = None
-        if state == CLOSED and bottom is not None:
-            by_boom = boom_line_distance(bottom, image.shape[0], image.shape[1], self.cfg)
-        return line, state, by_boom
+        if state == CLOSED:
+            self.boom_cols = view.cols
+            by_boom = boom_line_distance(view.bottom, image.shape[0], image.shape[1], self.cfg)
+        return lines, state, by_boom
+
+    def confirm(self, here, lines):
+        """Запомнить линии кадра; положение подтверждённой линии на пути или None."""
+        cfg = self.cfg
+        tol = cfg.confirm_tolerance
+        spots = [here + d for d in lines
+                 if self.ignored is None or abs(here + d - self.ignored) > 2 * tol]
+        keep = 4 * max(cfg.confirm_travel, 0.05)
+        self.marks = [m for m in self.marks if here - m[0] <= keep][-59:] + [(here, spots)]
+        # ближе 0.11 м сетка не проверяет кромку, дальше line_max_distance не ищет
+        nearest = 0.05 + cfg.line_margin[1]
+        for p in spots:
+            view = [m for m in self.marks if nearest <= p - m[0] <= cfg.line_max_distance]
+            hits = [(m[0], min(m[1], key=lambda q: abs(q - p))) for m in view if m[1]]
+            hits = [(h, q) for h, q in hits if abs(q - p) <= tol]
+            if len(hits) < max(cfg.confirm_frames, cfg.confirm_share * len(view)):
+                continue
+            if hits[-1][0] - hits[0][0] >= cfg.confirm_travel - 1e-9:
+                return float(np.median([q for _, q in hits]))
+        return None
 
     def look(self, obs):
         """Обработать новый кадр, если он пришёл."""
         if obs.image is None or obs.image_stamp == self.stamp:
             return
         self.stamp = obs.image_stamp
-        line, self.boom, by_boom = self.measure(obs.image)
+        lines, self.boom, by_boom = self.measure(obs.image)
+        # кадр снят чуть раньше шага: путь в момент кадра
+        lag = 0.0 if obs.image_stamp is None else max(0.0, obs.now - obs.image_stamp)
+        here = obs.path - lag * max(0.0, obs.speed)
+        line = self.confirm(here, lines)
         if line is not None:
-            self.line_seen = True
-        elif not self.line_seen:
-            line = by_boom  # линии ещё не было: оценка по опущенной стреле
-        near = line is not None and line <= self.cfg.start_distance
+            self.confirmed = line
+        near = self.confirmed is not None \
+            and 0.0 < self.confirmed - obs.path <= self.cfg.start_distance
         self.seen = self.seen + 1 if near or self.boom == CLOSED else 0
-        self.opened = self.opened + 1 if self.boom == OPEN else 0
-        if line is not None and self.phase in (None, APPROACH):
-            # кадр снят чуть раньше шага: поправка пути на задержку
-            lag = 0.0 if obs.image_stamp is None else max(0.0, obs.now - obs.image_stamp)
-            self.line_path = obs.path - lag * max(0.0, obs.speed) + line
+        # поднятую стрелу считаем только у линии: дальше красное над горизонтом может быть
+        # человеком, а опущенная стрела ещё не видна
+        at_line = near or self.phase in (WAIT, PASS)
+        self.opened = self.opened + 1 if self.boom == OPEN and at_line else 0
+        if self.boom == CLOSED:
+            self.closed_seen = True
+        if self.phase in (None, SEEK, APPROACH):
+            if self.confirmed is not None:
+                self.line_path = self.confirmed
+            elif by_boom is not None:
+                self.line_path = here + by_boom  # линии ещё нет: оценка по опущенной стреле
 
     def should_start(self, obs):
         self.look(obs)
-        return self.seen >= self.cfg.start_frames
+        if self.seen < self.cfg.start_frames:
+            return False
+        self.closed_seen = self.boom == CLOSED
+        return True
 
     def lane(self, obs, speed):
         if obs.lane_linear <= 0.0:
             return 0.0, 0.0  # регулятор потерял полосу
         return min(obs.lane_linear, speed), obs.lane_angular
 
+    def rearm(self, obs):
+        """Стрелы у линии не оказалось: забыть линию и искать шлагбаум дальше."""
+        self.ignored = self.line_path
+        self.confirmed = self.line_path = None
+        self.marks = []
+        self.seen = 0
+        self.phase = SEEK
+        self.seek_from = obs.path
+
     def step(self, obs):
         self.look(obs)
         cfg = self.cfg
         if self.phase is None:
             self.phase = APPROACH
+        if self.phase == SEEK:
+            if self.seen >= cfg.start_frames:
+                self.phase = APPROACH
+                self.closed_seen = self.boom == CLOSED
+            elif obs.path - self.seek_from > cfg.rearm_path:
+                return None
         if self.phase == APPROACH:
-            if self.opened >= cfg.open_frames:
+            # поднятая стрела у подтверждённой линии — проезжаем не останавливаясь
+            if self.confirmed is not None and self.opened >= cfg.open_frames:
                 self.phase = PASS
             elif self.line_path is not None and obs.path >= self.line_path - cfg.stop_gap:
                 self.phase = WAIT
-        elif self.phase == WAIT and self.opened >= cfg.open_frames:
-            self.phase = PASS
+                self.wait_since = obs.now
+        elif self.phase == WAIT:
+            if self.opened >= cfg.open_frames:
+                self.phase = PASS
+            elif not self.closed_seen and obs.now - self.wait_since >= cfg.blind_wait:
+                self.rearm(obs)
         elif self.phase == PASS and self.boom == CLOSED:
             self.phase = WAIT  # стрелу опустили снова
-        self.note = f'{self.phase}, стрела {self.boom}'
+            self.wait_since = obs.now
+        line = '' if self.confirmed is None else f', линия на {self.confirmed:.2f}'
+        self.note = f'{self.phase}, стрела {self.boom}{line}'
+        if self.phase == SEEK:
+            return self.lane(obs, obs.lane_linear)
         if self.phase == APPROACH:
             return self.lane(obs, cfg.approach_speed)
         if self.phase == WAIT:

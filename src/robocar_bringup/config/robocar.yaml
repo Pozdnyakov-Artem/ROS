@@ -135,21 +135,47 @@ mission:
       camera_height: 0.103
       camera_pitch: 0.20
       camera_hfov: 2.0071286
-      white_min_value: 200
+      # белое: S <= 60 и ярче асфальта перед роботом (нижний квартиль V) на 50, не темнее 90
+      white_min_value: 90
       white_max_saturation: 60
+      white_contrast: 50
+      # стоп-линия: поперёк курса (наклон до 0.2 рад), на 70 % полосы +-0.12 м, толщина
+      # 1.5..10 см, резкие кромки: пол в 2..6 см до и после темнее на 40, перепад между
+      # соседними строками кадра не меньше 0.25 полной разницы (у бликов кромки плавные)
       line_half_width: 0.12
       line_min_fraction: 0.7
+      line_min_thickness: 0.015
       line_max_thickness: 0.10
       line_max_distance: 0.95
+      line_max_angle: 0.2
+      line_angle_step: 0.05
+      line_margin: [0.02, 0.06]
+      edge_contrast: 40
+      edge_sharpness: 0.25
+      # линия принята, если стоит на месте трассы (путь + дальность в пределах 4 см) в 3 кадрах
+      # за 8 см пути и найдена в 60 % кадров, где была в поле зрения: блик едет с роботом
+      confirm_frames: 3
+      confirm_tolerance: 0.04
+      confirm_travel: 0.08
+      confirm_share: 0.6
       red_hue: [0, 8, 170, 179]
       red_min_saturation: 100
       red_min_value: 60
       boom_min_depression: 0.026
       boom_max_bearing: 0.6
+      # опущенная стрела ниже камеры: красное, непрерывно идущее вниз от горизонта (блоки,
+      # люди, флажок), и 6 столбцов рядом не считаются; красное стрелы шире 0.12 м, не выше 0.08 м
+      tall_rows: 2
+      tall_spread: 6
+      boom_min_width: 0.12
+      boom_max_height: 0.08
       raised_min_elevation: 0.17
+      raised_max_bearing: 0.7
       closed_pixels: 30
       open_pixels: 3
       raised_pixels: 20
+      # стрела не поднята, если её столбцы больше чем на 0.3 закрыл высокий красный предмет
+      hidden_share: 0.3
       boom_bottom: 0.042
       line_to_boom: 0.39
       start_distance: 0.8
@@ -159,6 +185,10 @@ mission:
       stop_gap: 0.17
       open_frames: 5
       pass_distance: 0.8
+      # у линии стоим, а опущенной стрелы так и не было: через 6 с дальше по полосе и ищем
+      # шлагбаум ещё 3 м (не та линия или стрелу не различить, а судья её уже поднял)
+      blind_wait: 6.0
+      rearm_path: 3.0
     # финиш: стоп за стартовым створом в бирюзовой зоне, до зоны торможения
     finish:
       teal_hue: [78, 98]
