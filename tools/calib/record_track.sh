@@ -35,8 +35,15 @@ else
   topics_arg="$record"
 fi
 echo "запись $sec с в $name: $record"
-# ros2 bag record завершает файл по SIGINT; +3 с на поиск топиков
-timeout -s INT $((sec + 3)) ros2 bag record $storage -o "$name" $topics_arg > "$name.log" 2>&1
+# ros2 bag record завершает файл по SIGINT; +3 с на поиск топиков; если SIGINT не сработал
+# (скрипт запущен в фоне из другого скрипта — там SIGINT игнорируется), через 10 с KILL:
+# metadata.yaml тогда не будет, но кадры из .db3 frames.py прочитает
+timeout -s INT -k 10 $((sec + 3)) ros2 bag record $storage -o "$name" $topics_arg \
+  > "$name.log" 2>&1
+if [ ! -f "$name/metadata.yaml" ]; then
+  echo "запись остановлена принудительно (нет metadata.yaml); кадры: tools/calib/frames.py $name"
+  exit 0
+fi
 ros2 bag info "$name" 2>/dev/null | grep -E "Duration|Count|$camera" | sed 's/^/  /'
 if ! ros2 bag info "$name" 2>/dev/null | grep "$camera" | grep -qv "Count: 0"; then
   echo "кадров нет: смотрите $name.log"
