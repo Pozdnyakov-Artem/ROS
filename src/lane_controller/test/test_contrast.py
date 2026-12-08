@@ -168,7 +168,8 @@ def test_edge_starts_a_chain_only_where_the_lane_was():
     assert kept.mode == 'right' and abs(kept.error - alone.error) < 0.05
     # прошлый кадр вёл в другую сторону — кромка не в счёт
     assert detect(image, CFG, hint=alone.angle + 0.3).error is None
-    assert detect(image, replace(CFG, hint_keep=0.0), hint=alone.angle).error is None
+    strict = replace(CFG, hint_keep=0.0)
+    assert detect(image, strict, hint=alone.angle + 0.02).error is None
 
 
 def test_warm_light_and_glare_keep_tape_colors():

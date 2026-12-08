@@ -186,6 +186,10 @@ def contrast_masks(image, cfg, top, bottom):
     warm = cv2.subtract(cv2.min(green, red), blue)
     bright, rise = local(value, cfg)
     golden, tint = local(warm, cfg)
+    # Блик на синеватом асфальте быстрее всего насыщает синий канал, и по V лента в нём
+    # пропадает раньше, чем по самому тёмному каналу; берётся больший из двух контрастов.
+    pale = local(cv2.min(cv2.min(blue, green), red), cfg)
+    bright, rise = cv2.max(bright, pale[0]), cv2.max(rise, pale[1])
     # оттенок отсекает красное и зелёное: полосы на стреле шлагбаума, короб парковки
     hue = cv2.cvtColor(view, cv2.COLOR_BGR2HSV)[..., 0]
     # цвет ленты — отношение двух её контрастов (по жёлтому и по яркости): блик срезает оба
