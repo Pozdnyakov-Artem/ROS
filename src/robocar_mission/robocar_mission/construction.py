@@ -98,8 +98,8 @@ class ConstructionConfig:
     def validate(self):
         positive = (self.block_spacing, self.block_offset, self.block_length, self.block_width,
                     self.robot_half_width, self.amplitude, self.entry_length, self.exit_length,
-                    self.min_entry, self.speed, self.min_speed, self.max_angular, self.angular_accel,
-                    self.heading_gain, self.lookahead,
+                    self.min_entry, self.speed, self.min_speed, self.max_angular,
+                    self.angular_accel, self.heading_gain, self.lookahead,
                     self.max_approach, self.start_distance, self.max_start_offset,
                     self.max_start_heading,
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
