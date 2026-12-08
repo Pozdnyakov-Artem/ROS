@@ -1,5 +1,7 @@
+from dataclasses import dataclass, replace
 import math
 
+import cv2
 import numpy as np
 import pytest
 from robocar_mission import mission, parking
@@ -53,18 +55,77 @@ def inside_box(wx, wy, box):
     return (wx > box[0]) & (wx < box[1]) & (wy > box[2]) & (wy < box[3])
 
 
-def render(pose):
+@dataclass(frozen=True)
+class Scene:
+    """Как трасса выглядит в кадре: цвета (BGR), общая яркость, блики, короб занятой клетки."""
+
+    asphalt: tuple = GREY
+    island: tuple = LIGHT
+    yellow: tuple = YELLOW
+    blue: tuple = BLUE
+    gain: float = 1.0
+    # блики на полу, едут с роботом: (вперёд, влево, полуоси вдоль и поперёк, добавка) в base_link
+    glare: tuple = ()
+    # короб в кадре: (занятая клетка, цвет BGR) или None
+    marker: tuple = None
+    # асфальт дальше стольких метров вперёд синий, как отражение синих стен у горизонта
+    far_blue: float = None
+
+
+SIM = Scene()
+# настоящая трасса по фото (HSV OpenCV): асфальт [107, 46, 94], остров [75, 6, 198],
+# жёлтая лента [21, 157, 230], синие клетки [109, 126, 150]
+REAL = Scene(asphalt=(94, 84, 77), island=(196, 198, 193), yellow=(88, 188, 230),
+             blue=(150, 103, 76))
+
+
+def project3(fwd, left, up, cfg=CFG, width=640, height=480):
+    """Точка (вперёд, влево, вверх) в base_link -> пиксель (u, v)."""
+    f = width / (2 * math.tan(cfg.camera_hfov / 2))
+    c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
+    ahead, vertical = fwd - cfg.camera_x, cfg.camera_height - up
+    depth = c * ahead + s * vertical
+    return ((width - 1) / 2 - f * left / depth,
+            (height - 1) / 2 + f * (c * vertical - s * ahead) / depth)
+
+
+def paint_box(image, pose, box, color, height=0.2):
+    """Короб на полу поверх кадра (видимый контур — выпуклая оболочка вершин)."""
+    x, y, yaw = pose
+    c, s = math.cos(yaw), math.sin(yaw)
+    corners = []
+    for wx in box[:2]:
+        for wy in box[2:]:
+            fwd, left = c * (wx - x) + s * (wy - y), -s * (wx - x) + c * (wy - y)
+            if fwd - CFG.camera_x < 0.05:
+                return  # короб сбоку или позади камеры
+            corners += [project3(fwd, left, 0.0), project3(fwd, left, height)]
+    hull = cv2.convexHull(np.round(np.array(corners) * 16).astype(np.int32))
+    cv2.fillConvexPoly(image, hull, color, shift=4)
+
+
+def render(pose, scene=SIM):
     """Кадр камеры с плоским полом: асфальт, светлый остров, жёлтые ленты, синие клетки."""
     wx, wy = to_world(pose, *GROUND)
     image = np.empty(wx.shape + (3,), np.uint8)
-    image[:] = GREY
+    image[:] = scene.asphalt
+    if scene.far_blue is not None:
+        with np.errstate(invalid='ignore'):
+            image[GROUND[0] >= scene.far_blue] = scene.blue
     island = inside_box(wx, wy, ISLAND) & ~inside_box(wx, wy, (CELLS[0], CELLS[1], 0.3, CELLS[2]))
-    image[island] = LIGHT
+    image[island] = scene.island
     for tape in YELLOW_TAPES:
-        image[inside_box(wx, wy, tape)] = YELLOW
+        image[inside_box(wx, wy, tape)] = scene.yellow
     blue = inside_box(wx, wy, CELLS) & ~((wx > DIVIDER[0]) & (wx < DIVIDER[1]))
-    image[blue] = BLUE
-    return image
+    image[blue] = scene.blue
+    if scene.marker is not None:
+        paint_box(image, pose, marker_box(scene.marker[0]), scene.marker[1])
+    out = image.astype(float)
+    for fwd, left, a, b, amp in scene.glare:
+        with np.errstate(invalid='ignore'):
+            spot = np.exp(-((GROUND[0] - fwd) / a) ** 2 - ((GROUND[1] - left) / b) ** 2)
+        out += amp * np.nan_to_num(spot)[..., None]
+    return np.clip(out * scene.gain, 0, 255).astype(np.uint8)
 
 
 def ray_box(origin, angle, box):
@@ -105,7 +166,8 @@ def lane_command(pose):
     return 0.09, max(-0.95, min(0.95, -3.0 * (y - LANE_Y) - 2.0 * parking.wrap(yaw)))
 
 
-def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=True):
+def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=True,
+             scene=SIM):
     """Замкнутый контур станции на кинематической модели; журнал (t, поза, фаза, команда)."""
     # одометрия — своё счисление: как в Gazebo занижает повороты на 6 %, начало и курс сдвинуты
     # (мировым координатам не верим); гироскоп точен, но тоже со своим нулём
@@ -127,7 +189,7 @@ def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=T
             gyro_yaw=pose[2] - 1.0 if gyro else None,
             lane_linear=lane_v, lane_angular=lane_w, lane_error=0.0,
             scan_xy=scan(pose, occupied), scan_stamp=t,
-            image=render(pose) if need_image else None, image_stamp=t)
+            image=render(pose, scene) if need_image else None, image_stamp=t)
         if not active:
             active = station.should_start(obs)
         command = station.step(obs) if active else (lane_v, lane_w)
@@ -340,3 +402,116 @@ def test_floor_before_cells(pose, light):
     assert abs(edge.angle) <= CFG.edge_angle
     share = parking.gap_light(parking.light_mask(image, CFG), edge, CFG)
     assert (share > 0.6) if light else (share < 0.1)
+
+
+def patch(scene, color, gain=1.0, glare=0, balance=(1.0, 1.0, 1.0)):
+    """Маска синего на пятне цвета color слева у горизонта; перед роботом асфальт сцены."""
+    image = np.full((480, 640, 3), scene.asphalt, float)
+    image[210:260, 20:200] = color
+    image[210:260, 20:200] += glare
+    image = np.clip(image * gain * np.array(balance), 0, 255).astype(np.uint8)
+    return parking.blue_mask(image, CFG)[215:255, 25:195]
+
+
+# тёплый свет ламп вечером: баланс белого B x0.88, R x1.08 (BGR)
+WARM = (0.88, 1.0, 1.08)
+
+
+@pytest.mark.parametrize('gain', [0.5, 0.7, 1.0, 1.4, 1.8])
+@pytest.mark.parametrize('balance', [(1.0, 1.0, 1.0), WARM])
+def test_blue_cells_and_dark_blue_asphalt_separate_at_any_brightness(gain, balance):
+    # асфальт настоящей трассы того же синего тона, что и клетки, но бледнее
+    for scene in (SIM, REAL):
+        assert patch(scene, scene.asphalt, gain, balance=balance).max() == 0
+        if gain <= 1.4:
+            assert patch(scene, scene.blue, gain, balance=balance).min() == 255
+
+
+@pytest.mark.parametrize('glare', [40, 70])
+def test_glare_on_cells_keeps_them_blue_and_asphalt_not(glare):
+    for scene in (SIM, REAL):
+        assert patch(scene, scene.blue, glare=glare).min() == 255
+        assert patch(scene, scene.asphalt, glare=glare).max() == 0
+
+
+def test_noisy_dark_cells_still_blue():
+    # темно, тёплый свет и шум камеры (как профиль real_dark узла помех)
+    rng = np.random.default_rng(1)
+    image = np.full((480, 640, 3), REAL.asphalt, float)
+    image[210:260, 20:200] = REAL.blue
+    image = image * 0.6 * np.array(WARM) + rng.normal(0, 7, image.shape)
+    mask = parking.blue_mask(np.clip(image, 0, 255).astype(np.uint8), CFG)
+    assert mask[215:255, 25:195].mean() > 0.9 * 255
+    assert mask[300:].mean() < 0.01 * 255
+
+
+START_POSES = [
+    ((-1.8, LANE_Y, 0.0), True),
+    ((-1.7, LANE_Y - 0.09, -0.05), True),
+    ((-2.12, 1.1, -math.pi / 2), False),
+    ((-1.0, 1.72, math.pi), False),
+    ((0.3, 1.72, math.pi), False),
+    ((-0.2, 1.72, math.pi), False),
+    ((-0.45, 1.66, math.pi), False),
+]
+
+
+def starts(pose, scene):
+    station = parking.Parking(CFG, log=lambda text: None)
+    obs = mission.Observation(now=0.0, image=render(pose, scene))
+    return [station.should_start(obs) for _ in range(CFG.start_frames)][-1]
+
+
+@pytest.mark.parametrize('gain', [0.55, 1.0, 1.5])
+@pytest.mark.parametrize('pose, expected', START_POSES)
+def test_start_with_real_colours_and_other_light(pose, expected, gain):
+    # раньше светлый пол был по абсолютной яркости: на 1.5 асфальт «светлел» и станция не
+    # начиналась, на 0.55 остров «темнел» и она начиналась на верхней прямой
+    assert starts(pose, replace(REAL, gain=gain)) == expected
+
+
+@pytest.mark.parametrize('glare', [
+    ((0.7, 0.33, 0.25, 0.05, 120), (1.0, 0.36, 0.2, 0.04, 150)),  # перед клетками
+    ((0.8, 0.6, 0.3, 0.15, 120),),   # на клетках
+    ((0.5, 0.0, 0.3, 0.1, 150), (0.9, 0.2, 0.2, 0.1, 120)),  # на полосе
+])
+@pytest.mark.parametrize('scene', [SIM, REAL])
+def test_glare_does_not_stop_the_start(glare, scene):
+    assert starts((-1.8, LANE_Y, 0.0), replace(scene, glare=glare))
+
+
+@pytest.mark.parametrize('pose', [(-2.12, 1.1, -math.pi / 2), (-0.2, 1.72, math.pi)])
+def test_glare_does_not_hide_the_island(pose):
+    # блики на острове и ленте перед клетками: всё равно не та прямая
+    glare = ((0.7, 0.35, 0.3, 0.06, 120), (1.0, 0.3, 0.2, 0.05, 100))
+    for scene in (SIM, REAL):
+        assert not starts(pose, replace(scene, glare=glare))
+
+
+@pytest.mark.parametrize('scene', [SIM, REAL])
+def test_blue_far_floor_does_not_hide_the_edge(scene):
+    # асфальт дальше 1 м синеет (отражение стен): такие строки синие с самого начала и в край
+    # не идут, край ищется по ближним
+    assert starts((-1.8, LANE_Y, 0.0), replace(scene, far_blue=1.0))
+    assert not starts((-0.2, 1.72, math.pi), replace(scene, far_blue=1.0))
+
+
+@pytest.mark.parametrize('occupied', ['left', 'right'])
+@pytest.mark.parametrize('colour', [(60, 170, 20), (150, 103, 76), (240, 240, 240)])
+def test_marker_colour_does_not_matter(occupied, colour):
+    # короб по регламенту синий, зелёный или белый: клетку выбирают по лидару и синему за ним
+    station, log = simulate(occupied, scene=replace(REAL, marker=(occupied, colour)))
+    free = 'right' if occupied == 'left' else 'left'
+    held = [pose for t, pose, phase, cmd in log if phase == parking.HOLD]
+    assert held and log[-1][2] == 'DONE'
+    assert inside(body_world(held[-1]), CELL_X[free], CELL_Y)
+
+
+@pytest.mark.parametrize('occupied', ['left', 'right'])
+def test_parks_with_real_colours_dim_light_and_glare(occupied):
+    scene = replace(REAL, gain=0.6, marker=(occupied, (240, 240, 240)),
+                    glare=((0.7, 0.33, 0.25, 0.05, 120), (0.6, 0.0, 0.3, 0.1, 150)))
+    station, log = simulate(occupied, scene=scene)
+    free = 'right' if occupied == 'left' else 'left'
+    held = [pose for t, pose, phase, cmd in log if phase == parking.HOLD]
+    assert held and inside(body_world(held[-1]), CELL_X[free], CELL_Y)
