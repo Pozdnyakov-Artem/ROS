@@ -105,6 +105,29 @@ def test_glare_spots_are_not_checker():
     assert finish.checker_distance(image, REAL_CFG) is None
 
 
+@pytest.mark.parametrize('gain', [(0.6, 0.6, 0.6), (0.5, 0.6, 0.7), (1.0, 1.2, 1.3)])
+def test_checker_with_default_thresholds_in_dim_or_bright_light(gain):
+    # тёмный зал с тёплым светом и пересвеченный: белые клетки сравниваются со своей строкой
+    image = render(-0.30, REAL).astype(np.float32) * np.array(gain, np.float32)
+    image = np.clip(image + np.random.default_rng(0).normal(0, 5, image.shape), 0, 255)
+    d = finish.checker_distance(image.astype(np.uint8), CFG)
+    assert d is not None and abs(d - near_edge(-0.30)) < 0.015
+
+
+@pytest.mark.parametrize('seed', range(12))
+def test_glare_stripes_and_folds_are_not_checker(seed):
+    # блики от окон и складки баннера: светлые полосы разной ширины под разными углами
+    rng = np.random.default_rng(seed)
+    image = render(-0.5, REAL, checker=False)
+    for _ in range(int(rng.integers(4, 10))):
+        x0, x1 = rng.integers(-200, 840, 2)
+        y0, y1 = rng.integers(230, 480, 2)
+        cv2.line(image, (int(x0), int(y0)), (int(x1), int(y1)), hsv(100, 15, 235),
+                 int(rng.integers(2, 30)))
+    image = cv2.GaussianBlur(image, (0, 0), 1.0)
+    assert finish.checker_distance(image, CFG) is None
+
+
 def test_zone_fraction_depends_on_thresholds():
     image = render(LINE + 0.10, REAL, checker=False)
     assert finish.zone_fraction(image, CFG) < 0.1  # бирюзовые пороги симулятора

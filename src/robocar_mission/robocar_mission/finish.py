@@ -20,7 +20,7 @@ class FinishConfig:
     # не темнее white_min_value и не насыщеннее white_max_saturation; на строке с клетками
     # разница светлого и тёмного не меньше min_contrast
     white_min_value: int = 90
-    white_max_saturation: int = 110
+    white_max_saturation: int = 140
     min_contrast: int = 40
     # где искать: дальность от камеры по полу, м; полуширина просмотра поперёк, м
     checker_near: float = 0.06

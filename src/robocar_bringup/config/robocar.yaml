@@ -189,7 +189,7 @@ mission:
       # white_max_saturation, разница светлого и тёмного на строке не меньше min_contrast
       # (калибровка: tools/calib)
       white_min_value: 90
-      white_max_saturation: 110
+      white_max_saturation: 140
       min_contrast: 40
       checker_near: 0.06
       checker_far: 0.40
