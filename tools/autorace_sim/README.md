@@ -97,3 +97,15 @@ Gazebo, помехи на них не влияют.
 ```bash
 python3 tools/autorace_sim/disturb_check.py --seconds 12
 ```
+
+## Привод с разгоном как у runtime r6
+
+`platform:=fake runtime_limits:=r6accel` — прослойка и имитация runtime со скоростями
+симулятора (0.40 м/с, 1.25 рад/с), но с разгоном r6 (0.25 м/с², 0.75 рад/с², шаг 0.1 с). Так
+проверяются станции, которым мешает инерция привода (стройка):
+
+```bash
+LAUNCH_ARGS="platform:=fake runtime_limits:=r6accel" /ws/lap_run.sh r6a_1 --first left --occupied right
+# то же с шумом лидара: свой профиль помех с scan_sigma
+LAUNCH_ARGS="platform:=fake runtime_limits:=r6accel disturb:=/ws/prof/lidar3.yaml" /ws/lap_run.sh r6a_2
+```
