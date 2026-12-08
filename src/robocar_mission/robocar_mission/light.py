@@ -111,8 +111,8 @@ def find_lamps(image, cfg, height=None):
     colored = (s >= cfg.min_saturation) & (v >= cfg.min_value)
     masks = {name: colored & hue_mask(h, getattr(cfg, name + '_hue')) for name in COLORS}
     spot = masks['red'] | masks['yellow'] | masks['green'] | (v >= cfg.core_value)
-    count, labels, stats, centers = cv2.connectedComponentsWithStats(spot.astype(np.uint8),
-                                                                    connectivity=8)
+    spot = spot.astype(np.uint8)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(spot, connectivity=8)
     lamps = []
     for i in range(1, count):
         bx, by, bw, bh, area = stats[i]
