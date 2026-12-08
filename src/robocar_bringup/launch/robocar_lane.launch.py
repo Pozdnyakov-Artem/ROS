@@ -17,6 +17,10 @@ from launch_ros.actions import Node
 SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
 # скорости симулятора, но разгон как в r6: проверка станций на инерционном приводе
 SIM_SPEED_R6_ACCEL = {'max_linear': 0.40, 'max_angular': 1.25}
+# с пределами r6 стройка должна знать, что привод поворачивает не быстрее 0.3 рад/с: тогда
+# она сама едет медленнее там, где змейка требует большего (иначе runtime обрежет команду,
+# и робот не успеет отвернуть от блока)
+R6_STATIONS = {'construction.max_angular': 0.3, 'construction.min_speed': 0.02}
 # топики датчиков, которые узел помех повторяет в /disturbed/...
 SENSORS = ('/camera/image_raw', '/scan', '/odom', '/imu')
 
@@ -29,6 +33,10 @@ def stack(context):
         # runtime на роботе работает по системным часам
         use_sim_time = 'false' if platform == 'robot' else 'true'
     params = [config, {'use_sim_time': use_sim_time == 'true'}]
+    limits = LaunchConfiguration('runtime_limits').perform(context)
+    # пределы скорости r6 действуют на роботе и в имитации runtime_limits:=r6
+    slow_drive = platform == 'robot' or (platform == 'fake' and limits == 'r6')
+    mission_params = params + [R6_STATIONS] if slow_drive else params
     disturb = LaunchConfiguration('disturb').perform(context)
     nodes = []
     sensors = []
@@ -50,7 +58,7 @@ def stack(context):
              parameters=params,
              remappings=[('color/image', camera), ('cmd_vel', 'lane/cmd_vel')]),
         Node(package='robocar_mission', executable='mission', output='screen',
-             parameters=params, remappings=sensors),
+             parameters=mission_params, remappings=sensors),
         Node(package='robocar_safety', executable='safety_gate', output='screen',
              parameters=params, remappings=safety_out + sensors),
     ]
@@ -61,7 +69,6 @@ def stack(context):
         # /cmd_vel слушает адаптер симулятора, поэтому команды идут в имитацию runtime
         # по отдельному топику, а она пишет в /sim/cmd_vel
         to_fake = [('cmd_vel', 'fake/cmd_vel')]
-        limits = LaunchConfiguration('runtime_limits').perform(context)
         extra = {'sim': [SIM_LIMITS], 'r6accel': [SIM_SPEED_R6_ACCEL]}.get(limits, [])
         fake_params = params + extra
         nodes += [

@@ -220,8 +220,8 @@ mission:
       speed: 0.10
       min_speed: 0.03
       # привод: предел угловой скорости и угловое ускорение (runtime r6: 0.75 рад/с^2).
-      # Траектория занимает долю path_share этих пределов, где нужно — робот замедляется;
-      # на роботе с пределом runtime 0.3 рад/с поставить max_angular: 0.3
+      # Траектория занимает долю path_share этих пределов, где нужно — робот замедляется.
+      # С пределами r6 (platform:=robot, runtime_limits:=r6) launch ставит max_angular 0.3
       max_angular: 1.0
       angular_accel: 0.75
       path_share: 0.6
