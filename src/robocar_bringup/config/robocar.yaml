@@ -70,13 +70,29 @@ mission:
     stop_margin: 0.09
     stop_time: 1.5
     still_speed: 0.005
-    light_top_fraction: 0.45
-    light_min_saturation: 120
-    light_min_value: 220
-    light_min_pixels: 8
-    light_red_hue: [0, 8, 170, 179]
-    light_yellow_hue: [18, 35]
-    light_green_hue: [55, 82]
+    # светофор: лампа — яркое компактное пятно в области roi (доли кадра: левый край, верх,
+    # правый край, низ); в симуляторе он слева, на трассе справа; низ области — у горизонта
+    light:
+      roi: [0.0, 0.0, 1.0, 0.42]
+      min_value: 220
+      min_saturation: 120
+      red_hue: [0, 8, 170, 179]
+      yellow_hue: [18, 35]
+      green_hue: [55, 82]
+      min_color_fraction: 0.4
+      # площадь пятна в пикселях кадра 640x480 (в симуляторе лампа 7x7, около 33 пикселей)
+      min_area: 6.0
+      max_area: 400.0
+      min_fill: 0.45
+      max_aspect: 2.2
+      # старт по зелёному только там, где до него arm_frames кадров горел красный или жёлтый
+      # (не дальше same_place диаметров лампы), и не позже memory секунд после него
+      require_cycle: true
+      arm_frames: 3
+      same_place: 4.0
+      min_shift: 4.0
+      memory: 20.0
+      max_gap: 1
     # парковка: камера и лидар как у robocar
     parking.camera_x: 0.06
     parking.camera_height: 0.103
@@ -159,18 +175,39 @@ mission:
       stop_gap: 0.17
       open_frames: 5
       pass_distance: 0.8
-    # финиш: стоп за стартовым створом в бирюзовой зоне, до зоны торможения
+    # финиш: стоп за стартовым створом (середина клетчатой полосы), до зоны торможения;
+    # створ ищется по клетчатой полосе, запасные признаки — цвет зоны разгона и путь
     finish:
-      teal_hue: [78, 98]
-      teal_min_saturation: 100
-      teal_min_value: 60
+      camera_x: 0.06
+      camera_height: 0.103
+      camera_pitch: 0.20
+      camera_hfov: 2.0071286
+      # белые клетки (калибровка: tools/calib)
+      white_min_value: 170
+      white_max_saturation: 70
+      checker_near: 0.06
+      checker_far: 0.40
+      checker_half_width: 0.16
+      checker_max_angle: 0.24
+      checker_angles: 5
+      min_transitions: 4
+      white_fraction: [0.2, 0.8]
+      square_length: [0.02, 0.08]
+      min_anticorrelation: 0.5
+      checker_frames: 2
+      line_offset: 0.036
+      stop_beyond: 0.45
+      # зона разгона: в симуляторе бирюзовая (H ~ 86), на трассе тёмно-зелёная (H ~ 74,
+      # S ~ 90, V ~ 68) — пороги с трассы дают tools/calib
+      zone_lower: [78, 100, 60]
+      zone_upper: [98, 255, 255]
       roi_top: 0.83
       roi_left: 0.3
       roi_right: 0.7
-      teal_fraction: 0.6
-      teal_frames: 2
-      min_path: 1.2
+      zone_fraction: 0.6
+      zone_frames: 2
       stop_after: 0.35
+      min_path: 1.2
       max_path: 3.4
     # стройка (станция CONSTRUCTION): змейка между тремя блоками по лидару
     construction:
