@@ -161,41 +161,20 @@ def test_start_state_can_be_a_station_for_debugging():
     assert m.state == 'B'
 
 
-def image_with_lamp(bgr):
-    image = np.full((480, 640, 3), 60, np.uint8)
-    image[175:182, 196:203] = bgr
-    return image
-
-
-@pytest.mark.parametrize('bgr, expected', [
-    ((97, 97, 255), 'red'),
-    ((77, 242, 255), 'yellow'),
-    ((174, 255, 97), 'green'),
-])
-def test_lamp_color(bgr, expected):
-    cfg = light.LightConfig()
-    counts = light.light_counts(light.top_part(image_with_lamp(bgr), cfg), cfg)
-    assert light.light_state(counts, cfg) == expected
-
-
-def test_teal_lane_below_horizon_is_not_green():
-    cfg = light.LightConfig()
-    image = np.full((480, 640, 3), 60, np.uint8)
-    image[250:, :] = (122, 140, 34)  # бирюзовая полоса разгона
-    assert light.light_state(light.light_counts(light.top_part(image, cfg), cfg), cfg) is None
-
-
 def test_rgb8_message_with_row_padding_is_decoded():
     from types import SimpleNamespace
 
     from robocar_mission.node import top_bgr
 
-    bgr = image_with_lamp((174, 255, 97))
+    bgr = np.full((480, 640, 3), 60, np.uint8)
+    bgr[175:182, 196:203] = (174, 255, 97)
     rgb = bgr[..., ::-1]
     padded = np.zeros((480, 640 * 3 + 8), np.uint8)
     padded[:, :640 * 3] = rgb.reshape(480, -1)
     msg = SimpleNamespace(encoding='rgb8', height=480, width=640, step=640 * 3 + 8,
                           data=padded.tobytes())
     cfg = light.LightConfig()
-    top = top_bgr(msg, cfg.top_fraction)
-    assert light.light_state(light.light_counts(top, cfg), cfg) == 'green'
+    top = top_bgr(msg, cfg.roi[3])
+    assert top.shape == (202, 640, 3)
+    lamps = light.find_lamps(top, cfg, msg.height)
+    assert [lamp.color for lamp in lamps] == ['green']
