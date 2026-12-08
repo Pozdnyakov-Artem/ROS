@@ -96,22 +96,49 @@ mission:
     stop_margin: 0.09
     stop_time: 1.5
     still_speed: 0.005
-    light_top_fraction: 0.45
-    light_min_saturation: 120
-    light_min_value: 220
-    light_min_pixels: 8
-    light_red_hue: [0, 8, 170, 179]
-    light_yellow_hue: [18, 35]
-    light_green_hue: [55, 82]
+    # светофор: лампа — яркое компактное пятно в области roi (доли кадра: левый край, верх,
+    # правый край, низ); в симуляторе он слева, на трассе справа; низ области — у горизонта
+    light:
+      roi: [0.0, 0.0, 1.0, 0.42]
+      # пятно: яркие пиксели цвета лампы и пересвеченный центр (V >= core_value)
+      min_value: 140
+      min_saturation: 90
+      core_value: 235
+      red_hue: [0, 8, 170, 179]
+      yellow_hue: [18, 35]
+      green_hue: [50, 95]
+      min_color_fraction: 0.4
+      # площадь пятна в пикселях кадра 640x480 (в симуляторе лампа 7x7, около 33 пикселей)
+      min_area: 6.0
+      max_area: 400.0
+      min_fill: 0.45
+      max_aspect: 2.2
+      # старт по зелёному только там, где до него arm_frames кадров горел красный или жёлтый
+      # (не дальше same_place диаметров лампы или min_shift пикселей кадра шириной 640),
+      # и не позже memory секунд после него
+      require_cycle: true
+      arm_frames: 3
+      same_place: 6.0
+      min_shift: 16.0
+      memory: 20.0
+      max_gap: 1
     # парковка: камера и лидар как у robocar
     parking.camera_x: 0.06
     parking.camera_height: 0.103
     parking.camera_pitch: 0.20
     parking.camera_hfov: 2.0071286
     parking.lidar_x: -0.130
-    # синие клетки (HSV) и их ближний край на полу слева
-    parking.blue_lower: [95, 100, 70]
+    # синие клетки (HSV) и их ближний край на полу слева. Тёмно-синий асфальт настоящей трассы
+    # того же тона, но бледнее (S ~ 46 против ~ 126), а яркость и баланс белого меняют S и
+    # цветность (max - min по BGR) обоих: клетки — S на 35 выше и цветность в 1.8 раза выше,
+    # чем у асфальта перед роботом (но не ниже S 50, цветности 15); кадр перед этим через
+    # медианный фильтр 5x5 (шум камеры в темноте)
+    parking.blue_lower: [95, 50, 50]
     parking.blue_upper: [118, 255, 255]
+    parking.blue_min_chroma: 15
+    parking.blue_s_margin: 35
+    parking.blue_chroma_ratio: 1.8
+    parking.blue_blur: 5
     parking.edge_near: 0.45
     parking.edge_far: 1.2
     parking.edge_step: 0.05
@@ -120,11 +147,21 @@ mission:
     # начало станции: край клеток в 0.25..0.6 м слева и не круче 15 градусов к курсу
     parking.edge_distance: [0.25, 0.6]
     parking.edge_angle: 0.26
-    # клетки прилегают к полосе: перед краем асфальт, а не светлый пол острова (как на
-    # верхней прямой и спуске); светлый пол — S <= 60, V >= 125, доля не больше 0.3
+    # клетки прилегают к полосе: перед краем асфальт, а не остров (как на верхней прямой и
+    # спуске). Остров — светлый пол (S <= 60, в 1.2 раза ярче и в 0.7 раза бледнее асфальта
+    # перед роботом: блик и общая яркость отношения не меняют) на 0.3 полосы 3..13 см от края
+    # или сплошная жёлтая лента на половине длины полосы 15..40 см от края; синего в полосе
+    # 3..13 см не больше 0.3 (иначе прямая края прошла через клетки)
     parking.gap_depth: [0.03, 0.13]
-    parking.floor_light: [60, 125]
+    parking.floor_light: [60, 60]
+    parking.floor_value_ratio: 1.2
+    parking.floor_chroma_ratio: 0.7
     parking.gap_light: 0.3
+    parking.tape_depth: [0.15, 0.40]
+    parking.tape_hue: [16, 35]
+    parking.tape_min_saturation: 80
+    parking.gap_tape: 0.5
+    parking.gap_blue: 0.3
     # столько кадров подряд для начала станции и для решения о клетке
     parking.start_frames: 3
     parking.decide_frames: 3
@@ -161,23 +198,57 @@ mission:
       camera_height: 0.103
       camera_pitch: 0.20
       camera_hfov: 2.0071286
-      white_min_value: 200
+      # белое: S <= 60 и ярче асфальта перед роботом (нижний квартиль V) на 50, не темнее 90
+      white_min_value: 90
       white_max_saturation: 60
+      white_contrast: 50
+      # стоп-линия: поперёк курса (наклон до 0.2 рад), на 70 % полосы +-0.12 м, толщина
+      # 1.5..10 см, резкие кромки: пол в 2..6 см до и после темнее на 40, перепад между
+      # соседними строками кадра не меньше 0.25 полной разницы (у бликов кромки плавные)
       line_half_width: 0.12
       line_min_fraction: 0.7
+      line_min_thickness: 0.015
       line_max_thickness: 0.10
       line_max_distance: 0.95
+      line_max_angle: 0.2
+      line_angle_step: 0.05
+      line_margin: [0.02, 0.06]
+      edge_contrast: 40
+      edge_sharpness: 0.25
+      # линия принята, если стоит на месте трассы (путь + дальность в пределах 4 см) в 3 кадрах
+      # за 8 см пути и найдена в 60 % кадров, где была в поле зрения: блик едет с роботом
+      confirm_frames: 3
+      confirm_tolerance: 0.04
+      confirm_travel: 0.08
+      confirm_share: 0.6
+      # и курс за это время менялся не больше чем на 0.12 рад (линия стоит на прямой)
+      confirm_max_turn: 0.12
       red_hue: [0, 8, 170, 179]
       red_min_saturation: 100
       red_min_value: 60
       boom_min_depression: 0.026
       boom_max_bearing: 0.6
+      # опущенная стрела ниже камеры: красное, непрерывно идущее вниз от горизонта (блоки,
+      # люди, флажок; вертикали мира в кадре сходятся книзу), и 2 пикселя рядом не считаются;
+      # красное стрелы шире 0.12 м и не выше 0.08 м
+      tall_rows: 2
+      tall_spread: 2
+      boom_min_width: 0.12
+      boom_max_height: 0.08
+      # красные пятна меньше 4 пикселей — шум камеры (на тёмно-коричневой зоне торможения)
+      boom_min_blob: 4
       raised_min_elevation: 0.17
+      raised_max_bearing: 0.7
       closed_pixels: 30
       open_pixels: 3
       raised_pixels: 20
+      # стрела не поднята, если её столбцы больше чем на 0.3 закрыл высокий красный предмет
+      hidden_share: 0.3
       boom_bottom: 0.042
       line_to_boom: 0.39
+      # пока видна опущенная стрела, линия — только в 0.25 м от места по стреле (на настоящей
+      # трассе сначала измерить line_to_boom: при ошибке больше допуска линию не примем)
+      line_boom_tolerance: 0.25
       start_distance: 0.8
       start_frames: 2
       approach_speed: 0.08
@@ -185,18 +256,50 @@ mission:
       stop_gap: 0.17
       open_frames: 5
       pass_distance: 0.8
-    # финиш: стоп за стартовым створом в бирюзовой зоне, до зоны торможения
+      # у линии стоим, а опущенной стрелы так и не было: через 6 с дальше по полосе и ищем
+      # шлагбаум ещё 3 м (не та линия или стрелу не различить, а судья её уже поднял)
+      blind_wait: 6.0
+      rearm_path: 3.0
+    # финиш: стоп за стартовым створом (середина клетчатой полосы), до зоны торможения;
+    # створ ищется по клетчатой полосе, запасные признаки — цвет зоны разгона и путь
     finish:
-      teal_hue: [78, 98]
-      teal_min_saturation: 100
-      teal_min_value: 60
+      camera_x: 0.06
+      camera_height: 0.103
+      camera_pitch: 0.20
+      camera_hfov: 2.0071286
+      # белые клетки: светлее середины своей строки, не темнее white_min_value, не насыщеннее
+      # white_max_saturation, разница светлого и тёмного на строке не меньше min_contrast
+      # (калибровка: tools/calib)
+      white_min_value: 90
+      white_max_saturation: 140
+      min_contrast: 40
+      checker_near: 0.06
+      checker_far: 0.40
+      checker_half_width: 0.16
+      checker_max_angle: 0.24
+      checker_angles: 5
+      min_transitions: 4
+      white_fraction: [0.2, 0.8]
+      # клетки 5.3 см поперёк (внутренние отрезки строки) и 3.6 см вдоль хода
+      square_width: [0.03, 0.08]
+      square_length: [0.02, 0.08]
+      min_anticorrelation: 0.5
+      checker_frames: 2
+      line_offset: 0.036
+      stop_beyond: 0.45
+      # зона разгона: в симуляторе бирюзовая (H ~ 86), на трассе тёмно-зелёная (H ~ 74,
+      # S ~ 90, V ~ 68) — пороги с трассы дают tools/calib
+      zone_lower: [78, 100, 60]
+      zone_upper: [98, 255, 255]
       roi_top: 0.83
       roi_left: 0.3
       roi_right: 0.7
-      teal_fraction: 0.6
-      teal_frames: 2
-      min_path: 1.2
+      zone_fraction: 0.6
+      zone_frames: 2
       stop_after: 0.35
+      # от начала станции: зона — не раньше min_path, клетки — не раньше checker_min_path (м)
+      min_path: 1.2
+      checker_min_path: 0.8
       max_path: 3.4
     # стройка (станция CONSTRUCTION): змейка между тремя блоками по лидару
     construction:
