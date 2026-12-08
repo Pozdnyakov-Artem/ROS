@@ -14,7 +14,8 @@ def bgr(hsv):
     return cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0]
 
 
-def floor_image(near, depth=0.36, stripes=True, glare=None, cfg=CFG, shape=(480, 640)):
+def floor_image(near, depth=0.36, stripes=True, glare=None, spot=None, cfg=CFG,
+                shape=(480, 640)):
     """Кадр пола: зона торможения начинается в near м от камеры (может быть < 0)."""
     height, width = shape
     f = width / 2 / math.tan(cfg.camera_hfov / 2)
@@ -34,7 +35,10 @@ def floor_image(near, depth=0.36, stripes=True, glare=None, cfg=CFG, shape=(480,
         else:
             color = BROWN
         if glare is not None and glare[0] <= d < glare[1]:
-            color = (0, 0, 250)
+            # блик высветляет пол: тон остаётся, насыщенность падает
+            color = (color[0], 30, 235) if len(glare) < 3 else glare[2]
+        if spot is not None and spot[0] <= d < spot[1]:
+            color = BROWN
         image[row] = bgr(color)
     return image
 
@@ -66,13 +70,41 @@ def test_no_zone_in_frame():
 
 def test_band_of_wrong_depth_is_not_the_zone():
     assert brake.zone_edges(floor_image(0.3, depth=0.15), CFG) == (None, None)
+    assert brake.zone_edges(floor_image(0.3, depth=0.50), CFG) == (None, None)
     assert brake.zone_edges(floor_image(0.3, depth=0.04), CFG) == (None, None)
 
 
-def test_short_glare_inside_zone_is_ignored():
-    near, far = brake.zone_edges(floor_image(0.3, glare=(0.40, 0.42)), CFG)
+@pytest.mark.parametrize('glare', [(0.40, 0.42), (0.38, 0.50)])
+def test_glare_inside_zone_does_not_split_it(glare):
+    near, far = brake.zone_edges(floor_image(0.3, glare=glare), CFG)
     assert near == pytest.approx(0.3, abs=0.02)
     assert far == pytest.approx(0.66, abs=0.04)
+
+
+def test_zone_mostly_under_glare_is_still_found():
+    # тёплыми остались только первые 7 см зоны, дальше блик до самого её края
+    near, far = brake.zone_edges(floor_image(0.3, glare=(0.37, 0.66)), CFG)
+    assert near == pytest.approx(0.3, abs=0.02)
+    assert far == pytest.approx(0.66, abs=0.04)
+    # блик без единого тёплого ряда зоной не считается
+    assert brake.zone_edges(floor_image(3.0, glare=(0.3, 0.66, (25, 30, 235))), CFG) \
+        == (None, None)
+    # засвеченный добела блик поперёк зоны её не делит
+    near, far = brake.zone_edges(floor_image(0.3, glare=(0.40, 0.50, (0, 0, 255))), CFG)
+    assert (near, far) == (pytest.approx(0.3, abs=0.02), pytest.approx(0.66, abs=0.04))
+
+
+def test_glare_is_not_taken_for_the_far_edge():
+    # ближний край уже под камерой, блик посреди зоны: дальний край — за бликом
+    near, far = brake.zone_edges(floor_image(-0.05, glare=(0.12, 0.20)), CFG)
+    assert near is None
+    assert far == pytest.approx(0.31, abs=0.01)
+
+
+def test_warm_spot_before_zone_is_skipped():
+    near, far = brake.zone_edges(floor_image(0.45, spot=(0.20, 0.24)), CFG)
+    assert near == pytest.approx(0.45, abs=0.02)
+    assert far == pytest.approx(0.81, abs=0.04)
 
 
 def test_rest_uses_nearest_visible_edge():

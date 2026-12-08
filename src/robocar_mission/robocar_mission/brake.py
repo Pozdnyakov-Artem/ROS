@@ -20,6 +20,11 @@ class BrakeConfig:
     # перед ней зелёная зона разгона, за ней асфальт — оба холодных тонов
     zone_lower: tuple = (8, 60, 30)
     zone_upper: tuple = (40, 255, 255)
+    # блик на глянцевом полу высветляет зону: яркость не ниже glare_value, насыщенность
+    # ниже, чем у зоны, тон прежний (или любой, если насыщенность меньше glare_gray).
+    # Такие ряды продолжают зону, но сами зоной не считаются
+    glare_value: int = 150
+    glare_gray: int = 15
     # полоса пола перед роботом, в которой ищется зона: полуширина и дальности от камеры
     half_width: float = 0.10
     min_distance: float = 0.07
@@ -27,13 +32,16 @@ class BrakeConfig:
     step: float = 0.01
     # ряд пола относится к зоне, если тёплых точек в нём не меньше этой доли
     row_fraction: float = 0.5
-    # разрывы короче max_gap (блик) заполняются, зона — тёплая полоса не короче min_band
-    max_gap: float = 0.03
-    min_band: float = 0.08
     # глубина зоны по регламенту; если видны оба края, расстояние между ними должно
     # отличаться от неё не больше чем на depth_tolerance
     zone_depth: float = 0.36
-    depth_tolerance: float = 0.10
+    depth_tolerance: float = 0.08
+    # полосы тёплых и высветленных рядов в пределах глубины зоны считаются одной зоной,
+    # если таких рядов в ней не меньше доли min_fill, а тёплых — не меньше min_core, м;
+    # зона, у которой виден только один край, должна быть не короче min_band
+    min_fill: float = 0.6
+    min_core: float = 0.04
+    min_band: float = 0.08
     # край дальше max_edge_distance не используется: там пиксель — несколько сантиметров
     max_edge_distance: float = 0.7
     # кадр ищется, когда по одометрии до середины зоны осталось меньше search_distance, а
@@ -57,8 +65,10 @@ class BrakeConfig:
             raise ValueError('row_fraction вне (0, 1]')
         if len(self.zone_lower) != 3 or len(self.zone_upper) != 3:
             raise ValueError('zone_lower и zone_upper — тройки HSV')
-        if self.median_frames < 1 or self.max_gap < 0 or self.max_lag < 0:
-            raise ValueError('median_frames >= 1, max_gap и max_lag >= 0')
+        if not 0 < self.min_fill <= 1:
+            raise ValueError('min_fill вне (0, 1]')
+        if self.median_frames < 1 or self.max_lag < 0 or self.min_core < 0:
+            raise ValueError('median_frames >= 1, max_lag и min_core >= 0')
 
 
 def ground_grid(shape, cfg, lateral_points=21):
@@ -78,37 +88,34 @@ def ground_grid(shape, cfg, lateral_points=21):
 
 
 def zone_rows(image, cfg, grid=None):
-    """Для каждой дальности сетки: лежит ли ряд пола в зоне торможения; и дальности."""
+    """Для каждой дальности сетки: ряд пола в зоне, ряд в зоне или под бликом; дальности."""
     dist, rows, cols, seen = grid if grid is not None else ground_grid(image.shape, cfg)
     hsv = cv2.cvtColor(np.ascontiguousarray(image[rows, cols]), cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    hue = (h >= cfg.zone_lower[0]) & (h <= cfg.zone_upper[0])
     warm = cv2.inRange(hsv, np.array(cfg.zone_lower, np.uint8),
                        np.array(cfg.zone_upper, np.uint8)) > 0
-    inside = seen.all(axis=1) & ((warm & seen).mean(axis=1) >= cfg.row_fraction)
-    return inside, dist
+    glare = (v >= cfg.glare_value) & (s < cfg.zone_lower[1]) & (hue | (s < cfg.glare_gray))
+    full = seen.all(axis=1)
+    core = full & (warm.mean(axis=1) >= cfg.row_fraction)
+    maybe = full & ((warm | glare).mean(axis=1) >= cfg.row_fraction)
+    return core, maybe, dist
 
 
 def zone_edges(image, cfg, grid=None):
     """Дальности от камеры до ближнего и дальнего краёв зоны, м; None — край не виден."""
-    inside, dist = zone_rows(image, cfg, grid)
-    n = len(inside)
-    # ряды зоны группируются в полосы, короткие разрывы (блик) не считаются
-    gap = int(round(cfg.max_gap / cfg.step))
-    bands = []
-    i = 0
-    while i < n:
-        if not inside[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and inside[j]:
-            j += 1
-        if bands and i - bands[-1][1] <= gap:
-            bands[-1][1] = j
-        else:
-            bands.append([i, j])
-        i = j
-    for i, j in bands:
+    core, maybe, dist = zone_rows(image, cfg, grid)
+    n = len(maybe)
+    # начала и концы полос
+    edges = np.flatnonzero(np.diff(np.r_[False, maybe, False].astype(np.int8)))
+    starts, ends = edges[::2], edges[1::2]
+    reach = int(round((cfg.zone_depth + cfg.depth_tolerance) / cfg.step))
+    for i in starts:
+        # зона начинается с этой полосы и занимает все полосы в пределах своей глубины
+        j = int(ends[starts <= i + reach].max())
         length = (j - i) * cfg.step
+        if maybe[i:j].mean() < cfg.min_fill or core[i:j].sum() * cfg.step < cfg.min_core:
+            continue
         # край на границе сетки не виден: зона продолжается под камерой или вдали
         near = float(dist[i]) if i > 0 else None
         far = float(dist[j]) if j < n else None
