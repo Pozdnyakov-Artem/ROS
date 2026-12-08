@@ -404,24 +404,45 @@ def test_floor_before_cells(pose, light):
     assert (share > 0.6) if light else (share < 0.1)
 
 
-def pixel(color, gain=1.0, glare=0):
-    return np.clip(np.full((4, 4, 3), color, float) * gain + glare, 0, 255).astype(np.uint8)
+def patch(scene, color, gain=1.0, glare=0, balance=(1.0, 1.0, 1.0)):
+    """Маска синего на пятне цвета color слева у горизонта; перед роботом асфальт сцены."""
+    image = np.full((480, 640, 3), scene.asphalt, float)
+    image[210:260, 20:200] = color
+    image[210:260, 20:200] += glare
+    image = np.clip(image * gain * np.array(balance), 0, 255).astype(np.uint8)
+    return parking.blue_mask(image, CFG)[215:255, 25:195]
+
+
+# тёплый свет ламп вечером: баланс белого B x0.88, R x1.08 (BGR)
+WARM = (0.88, 1.0, 1.08)
 
 
 @pytest.mark.parametrize('gain', [0.5, 0.7, 1.0, 1.4, 1.8])
-def test_blue_cells_and_dark_blue_asphalt_separate_at_any_brightness(gain):
+@pytest.mark.parametrize('balance', [(1.0, 1.0, 1.0), WARM])
+def test_blue_cells_and_dark_blue_asphalt_separate_at_any_brightness(gain, balance):
     # асфальт настоящей трассы того же синего тона, что и клетки, но бледнее
     for scene in (SIM, REAL):
-        assert parking.blue_mask(pixel(scene.asphalt, gain), CFG).max() == 0
+        assert patch(scene, scene.asphalt, gain, balance=balance).max() == 0
         if gain <= 1.4:
-            assert parking.blue_mask(pixel(scene.blue, gain), CFG).min() == 255
+            assert patch(scene, scene.blue, gain, balance=balance).min() == 255
 
 
 @pytest.mark.parametrize('glare', [40, 70])
 def test_glare_on_cells_keeps_them_blue_and_asphalt_not(glare):
     for scene in (SIM, REAL):
-        assert parking.blue_mask(pixel(scene.blue, glare=glare), CFG).min() == 255
-        assert parking.blue_mask(pixel(scene.asphalt, glare=glare), CFG).max() == 0
+        assert patch(scene, scene.blue, glare=glare).min() == 255
+        assert patch(scene, scene.asphalt, glare=glare).max() == 0
+
+
+def test_noisy_dark_cells_still_blue():
+    # темно, тёплый свет и шум камеры (как профиль real_dark узла помех)
+    rng = np.random.default_rng(1)
+    image = np.full((480, 640, 3), REAL.asphalt, float)
+    image[210:260, 20:200] = REAL.blue
+    image = image * 0.6 * np.array(WARM) + rng.normal(0, 7, image.shape)
+    mask = parking.blue_mask(np.clip(image, 0, 255).astype(np.uint8), CFG)
+    assert mask[215:255, 25:195].mean() > 0.9 * 255
+    assert mask[300:].mean() < 0.01 * 255
 
 
 START_POSES = [

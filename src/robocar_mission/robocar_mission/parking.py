@@ -26,12 +26,18 @@ class ParkingConfig:
     camera_hfov: float = 2.0071286
     # лидар в base_link (для оценки центра короба важна точка обзора)
     lidar_x: float = -0.130
-    # синие клетки в HSV и цветность (max - min по BGR): тёмно-синий асфальт настоящей трассы
-    # того же тона, но бледнее (S ~ 46 против ~ 126) и темнее; блик (добавка белого) снижает S
-    # клеток, но почти не меняет их цветность
-    blue_lower: tuple = (95, 85, 70)
+    # синие клетки: оттенок и V в blue_lower..blue_upper; насыщенность и цветность (max - min
+    # по BGR) выше, чем у асфальта перед роботом: S >= S асфальта + blue_s_margin (не меньше
+    # blue_lower[1]), цветность >= цветность асфальта * blue_chroma_ratio (не меньше
+    # blue_min_chroma). Тёмно-синий асфальт настоящей трассы того же тона, но бледнее;
+    # общая яркость и баланс белого меняют S и цветность обоих, а не их разницу. Кадр перед
+    # этим сглаживается окном blue_blur (шум камеры в темноте)
+    blue_lower: tuple = (95, 50, 50)
     blue_upper: tuple = (118, 255, 255)
-    blue_min_chroma: int = 35
+    blue_min_chroma: int = 15
+    blue_s_margin: int = 35
+    blue_chroma_ratio: float = 1.8
+    blue_blur: int = 5
     # ближний край клеток ищется на линиях вперёд edge_near..edge_far через edge_step
     edge_near: float = 0.45
     edge_far: float = 1.2
@@ -116,7 +122,9 @@ class ParkingConfig:
         if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1 \
                 or not 0 <= self.gap_tape <= 1 or not 0 <= self.gap_blue <= 1:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1, доли gap_* в [0, 1]')
-        if min(self.floor_value_ratio, self.floor_chroma_ratio) <= 0:
+        if min(self.blue_blur, self.blue_s_margin, self.blue_min_chroma) < 0:
+            raise ValueError('blue_blur, blue_s_margin, blue_min_chroma не меньше 0')
+        if min(self.floor_value_ratio, self.floor_chroma_ratio, self.blue_chroma_ratio) <= 0:
             raise ValueError('отношения светлого пола к асфальту должны быть > 0')
         if self.min_speed > self.drive_speed or self.drive_speed > 0.25:
             raise ValueError('скорость заезда в (min_speed, 0.25]: назад адаптер даёт до 0.25')
@@ -167,30 +175,38 @@ def chroma(image):
 
 
 def blue_mask(image, cfg):
+    if cfg.blue_blur > 1:
+        image = cv2.medianBlur(image, cfg.blue_blur)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array(cfg.blue_lower, np.uint8),
-                       np.array(cfg.blue_upper, np.uint8))
-    mask[chroma(image) < cfg.blue_min_chroma] = 0
+    colour = chroma(image)
+    _, tint, sat = lane_floor(hsv, colour, cfg)
+    lower = np.array(cfg.blue_lower, np.uint8)
+    lower[1] = min(255, max(cfg.blue_lower[1], int(sat + cfg.blue_s_margin)))
+    mask = cv2.inRange(hsv, lower, np.array(cfg.blue_upper, np.uint8))
+    mask[colour < max(cfg.blue_min_chroma, cfg.blue_chroma_ratio * tint)] = 0
     return mask
 
 
 def lane_floor(hsv, colour, cfg):
-    """Яркость и цветность асфальта перед роботом (0.2..0.6 м вперёд, +-0.15 м вбок)."""
+    """Яркость, цветность и S асфальта перед роботом (0.2..0.6 м вперёд, +-0.15 м вбок)."""
     fwd, left = np.meshgrid(np.linspace(0.2, 0.6, 9), np.linspace(-0.15, 0.15, 7))
     height, width = hsv.shape[:2]
     u, v = project(fwd, left, cfg, width, height)
     ui, vi = np.round(u).astype(int), np.round(v).astype(int)
     ok = (ui >= 0) & (ui < width) & (vi >= 0) & (vi < height)
+    if not ok.any():
+        return 0.0, 0.0, 0.0
     ui, vi = ui[ok], vi[ok]
     # асфальт — самое тёмное из того, что обычно перед роботом (стрелки, линии светлее)
-    return float(np.percentile(hsv[vi, ui, 2], 25)), float(np.median(colour[vi, ui]))
+    return (float(np.percentile(hsv[vi, ui, 2], 25)), float(np.median(colour[vi, ui])),
+            float(np.median(hsv[vi, ui, 1])))
 
 
 def light_mask(image, cfg):
     """Светлый ненасыщенный пол (остров между полосами): светлее и бледнее асфальта полосы."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     colour = chroma(image)
-    value, tint = lane_floor(hsv, colour, cfg)
+    value, tint, _ = lane_floor(hsv, colour, cfg)
     mask = cv2.inRange(hsv, np.array((0, 0, cfg.floor_light[1]), np.uint8),
                        np.array((179, cfg.floor_light[0], 255), np.uint8))
     mask[(hsv[..., 2] < cfg.floor_value_ratio * value)

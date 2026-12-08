@@ -83,12 +83,17 @@ mission:
     parking.camera_pitch: 0.20
     parking.camera_hfov: 2.0071286
     parking.lidar_x: -0.130
-    # синие клетки (HSV) и их ближний край на полу слева; цветность (max - min по BGR) не меньше
-    # 35: тёмно-синий асфальт настоящей трассы того же тона, но бледнее (S ~ 46, цветность ~ 17),
-    # а блик снижает S клеток, но не их цветность
-    parking.blue_lower: [95, 85, 70]
+    # синие клетки (HSV) и их ближний край на полу слева. Тёмно-синий асфальт настоящей трассы
+    # того же тона, но бледнее (S ~ 46 против ~ 126), а яркость и баланс белого меняют S и
+    # цветность (max - min по BGR) обоих: клетки — S на 35 выше и цветность в 1.8 раза выше,
+    # чем у асфальта перед роботом (но не ниже S 50, цветности 15); кадр перед этим через
+    # медианный фильтр 5x5 (шум камеры в темноте)
+    parking.blue_lower: [95, 50, 50]
     parking.blue_upper: [118, 255, 255]
-    parking.blue_min_chroma: 35
+    parking.blue_min_chroma: 15
+    parking.blue_s_margin: 35
+    parking.blue_chroma_ratio: 1.8
+    parking.blue_blur: 5
     parking.edge_near: 0.45
     parking.edge_far: 1.2
     parking.edge_step: 0.05
