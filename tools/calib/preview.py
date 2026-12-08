@@ -56,7 +56,7 @@ PANELS = (
     ('gate: white line, red boom', (('stop_line', (255, 255, 255)), ('boom_red', (0, 0, 255))),
      None),
     ('finish: zone, checker grid white', (('finish_zone', (0, 200, 0)),
-                                     ('checker_white', (255, 0, 255))), None),
+                                           ('checker_white', (255, 0, 255))), None),
 )
 
 
