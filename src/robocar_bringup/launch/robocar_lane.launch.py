@@ -1,5 +1,7 @@
 """Полоса -> стейт-машина -> защитный останов -> /cmd_vel; sim:=true поднимает симулятор."""
 
+# disturb:=<профиль> ставит между симулятором и контуром узел помех (robocar_sim_tools)
+
 import os
 
 from ament_index_python.packages import get_package_share_directory
@@ -13,6 +15,8 @@ from launch_ros.actions import Node
 # пределы адаптера и разгон привода симулятора вместо пределов runtime r6
 # (0.1 м/с, 0.3 рад/с, 0.25 м/с^2, 0.75 рад/с^2)
 SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
+# топики датчиков, которые узел помех повторяет в /disturbed/...
+SENSORS = ('/camera/image_raw', '/scan', '/odom', '/imu')
 
 
 def stack(context):
@@ -23,16 +27,30 @@ def stack(context):
         # runtime на роботе работает по системным часам
         use_sim_time = 'false' if platform == 'robot' else 'true'
     params = [config, {'use_sim_time': use_sim_time == 'true'}]
+    disturb = LaunchConfiguration('disturb').perform(context)
+    nodes = []
+    sensors = []
+    camera = '/camera/image_raw'
+    if disturb != 'off':
+        # имя профиля из robocar_sim_tools/profiles или путь к своему yaml
+        profile = disturb if os.sep in disturb else os.path.join(
+            get_package_share_directory('robocar_sim_tools'), 'profiles', disturb + '.yaml')
+        if not os.path.isfile(profile):
+            raise RuntimeError(f'нет профиля помех {profile}')
+        nodes.append(Node(package='robocar_sim_tools', executable='disturb', output='screen',
+                          parameters=[profile, {'use_sim_time': use_sim_time == 'true'}]))
+        sensors = [(topic, '/disturbed' + topic) for topic in SENSORS]
+        camera = '/disturbed' + camera
     # sim: защита пишет прямо в /cmd_vel; fake и robot: в прослойку runtime
     safety_out = [] if platform == 'sim' else [('cmd_vel', 'cmd_vel_safe')]
-    nodes = [
+    nodes += [
         Node(package='lane_controller', executable='lane_controller', output='screen',
              parameters=params,
-             remappings=[('color/image', '/camera/image_raw'), ('cmd_vel', 'lane/cmd_vel')]),
+             remappings=[('color/image', camera), ('cmd_vel', 'lane/cmd_vel')]),
         Node(package='robocar_mission', executable='mission', output='screen',
-             parameters=params),
+             parameters=params, remappings=sensors),
         Node(package='robocar_safety', executable='safety_gate', output='screen',
-             parameters=params, remappings=safety_out),
+             parameters=params, remappings=safety_out + sensors),
     ]
     if platform == 'robot':
         nodes.append(Node(package='robocar_platform', executable='platform', output='screen',
@@ -49,7 +67,7 @@ def stack(context):
             Node(package='robocar_platform', executable='platform', output='screen',
                  parameters=params, remappings=to_fake),
             Node(package='robocar_platform', executable='fake_runtime', output='screen',
-                 parameters=fake_params, remappings=to_fake),
+                 parameters=fake_params, remappings=to_fake + sensors),
         ]
     return nodes
 
@@ -68,6 +86,9 @@ def generate_launch_description():
         DeclareLaunchArgument('platform', default_value='sim', choices=['sim', 'fake', 'robot']),
         # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора
         DeclareLaunchArgument('runtime_limits', default_value='r6', choices=['r6', 'sim']),
+        # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, glare,
+        # sensors — профиль узла disturb, контур слушает /disturbed/...
+        DeclareLaunchArgument('disturb', default_value='off'),
     ]
     try:
         sim_launch = os.path.join(get_package_share_directory('robot_bringup'), 'launch',
