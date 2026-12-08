@@ -83,3 +83,17 @@ source.close()
 ```
 
 Телепорт робота (`reset.sh`) рвёт траекторию: путь через разрыв не считается.
+
+## Помехи как на настоящей трассе
+
+Узел помех живёт в пакете `src/robocar_sim_tools` (описание профилей — в его README):
+`ros2 launch robocar_bringup robocar_lane.launch.py disturb:=real` или
+`LAUNCH_ARGS="disturb:=real" /ws/lap_run.sh NAME`. Судья и `lane_monitor.py` берут позу из
+Gazebo, помехи на них не влияют.
+
+`disturb_check.py` сравнивает исходные топики и `/disturbed/...` при запущенном узле: метки
+времени, частоты, задержку публикации.
+
+```bash
+python3 tools/autorace_sim/disturb_check.py --seconds 12
+```
