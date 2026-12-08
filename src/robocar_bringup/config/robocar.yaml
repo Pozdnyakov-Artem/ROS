@@ -215,7 +215,9 @@ mission:
       zone_fraction: 0.6
       zone_frames: 2
       stop_after: 0.35
+      # от начала станции: зона — не раньше min_path, клетки — не раньше checker_min_path (м)
       min_path: 1.2
+      checker_min_path: 0.8
       max_path: 3.4
     # стройка (станция CONSTRUCTION): змейка между тремя блоками по лидару
     construction:

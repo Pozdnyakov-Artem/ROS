@@ -55,8 +55,10 @@ class FinishConfig:
     zone_frames: int = 2
     # от кадра с зоной под камерой до команды стоп
     stop_after: float = 0.35
-    # с начала станции (робот под стрелой): раньше полосу и зону видно только сбоку
+    # с начала станции (робот под стрелой): зону раньше видно только сбоку; клетки узнаются
+    # надёжнее (на всём круге без ложных), их ищем раньше — запас на ошибку одометрии
     min_path: float = 1.2
+    checker_min_path: float = 0.8
     # ничего не увидели — стоп через max_path от начала станции (ещё до зоны торможения)
     max_path: float = 3.4
 
@@ -81,11 +83,11 @@ class FinishConfig:
                 or not 0 < self.min_anticorrelation <= 1:
             raise ValueError('checker_angles >= 1, min_transitions >= 2, '
                              'min_anticorrelation в (0, 1]')
-        values = (self.min_path, self.stop_after, self.max_path, self.stop_beyond,
-                  self.line_offset, self.camera_height)
+        values = (self.min_path, self.checker_min_path, self.stop_after, self.max_path,
+                  self.stop_beyond, self.line_offset, self.camera_height)
         if not all(math.isfinite(v) and v >= 0 for v in values) \
-                or self.min_path >= self.max_path:
-            raise ValueError('нужно 0 <= min_path < max_path, расстояния >= 0')
+                or max(self.min_path, self.checker_min_path) >= self.max_path:
+            raise ValueError('нужно 0 <= min_path, checker_min_path < max_path, расстояния >= 0')
 
 
 def zone_fraction(image, cfg):
@@ -149,8 +151,8 @@ def even_runs(white, seen, cfg):
     values = white[seen].astype(np.int8)
     edges = np.flatnonzero(np.diff(values)) + 1
     widths = np.diff(edges) * LATERAL_STEP
-    return len(widths) >= 3 and bool(np.all((widths >= cfg.square_width[0] - 1e-9)
-                                             & (widths <= cfg.square_width[1] + 1e-9)))
+    lo, hi = cfg.square_width
+    return len(widths) >= 3 and bool(np.all((widths >= lo - 1e-9) & (widths <= hi + 1e-9)))
 
 
 def checker_distance(image, cfg, grid=None):
@@ -176,6 +178,8 @@ def checker_distance(image, cfg, grid=None):
         for i in np.flatnonzero(rows_ok[k]):
             if best is not None and dist[i] >= best:
                 break
+            if i == 0 or rows_ok[k, i - 1]:
+                continue  # ближний край обрезан началом просмотра: дальность неизвестна
             j = np.arange(i + lo, min(i + hi, len(dist) - 1) + 1)
             j = j[rows_ok[k, j]]
             if len(j) and (sign[k, j] @ sign[k, i]).min() / count[k, i] \
@@ -215,7 +219,9 @@ class FinishStation(Station):
         if self.grid_shape != obs.image.shape[:2]:
             self.grid = checker_grid(obs.image.shape, cfg)
             self.grid_shape = obs.image.shape[:2]
-        near = checker_distance(obs.image, cfg, self.grid)
+        near = None
+        if travelled >= cfg.checker_min_path:
+            near = checker_distance(obs.image, cfg, self.grid)
         self.checker = self.checker + 1 if near is not None else 0
         if self.checker >= cfg.checker_frames:
             # кадр снят чуть раньше шага: поправка пути на задержку
@@ -228,7 +234,7 @@ class FinishStation(Station):
             if not self.by_checker or abs(stop - self.stop_path) < 0.15:
                 self.stop_path = stop
                 self.by_checker = True
-        if self.stop_path is None:
+        if self.stop_path is None and travelled >= cfg.min_path:
             seen = zone_fraction(obs.image, cfg) >= cfg.zone_fraction
             self.zone = self.zone + 1 if seen else 0
             if self.zone >= cfg.zone_frames:
@@ -240,7 +246,8 @@ class FinishStation(Station):
         travelled = obs.path - self.start_path
         if obs.image is not None and obs.image_stamp != self.stamp:
             self.stamp = obs.image_stamp
-            if travelled >= cfg.min_path and (self.stop_path is None or self.by_checker):
+            early = min(cfg.min_path, cfg.checker_min_path)
+            if travelled >= early and (self.stop_path is None or self.by_checker):
                 self.look(obs, travelled)
         if self.stop_path is None and travelled >= cfg.max_path:
             self.stop_path = obs.path

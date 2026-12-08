@@ -73,11 +73,17 @@ def near_edge(axle_x):
     return LINE - SQUARE[0] - axle_x - CFG.camera_x
 
 
-@pytest.mark.parametrize('axle_x', [-0.40, -0.30, -0.22, -0.15])
+@pytest.mark.parametrize('axle_x', [-0.40, -0.30, -0.22, -0.17])
 @pytest.mark.parametrize('palette, cfg', [(SIM, CFG), (REAL, REAL_CFG)])
 def test_checker_distance(axle_x, palette, cfg):
     d = finish.checker_distance(render(axle_x, palette), cfg)
     assert d is not None and abs(d - near_edge(axle_x)) < 0.012
+
+
+def test_checker_with_cut_near_edge_gives_no_distance():
+    # ближний край клеток уже ближе начала просмотра: дальность до него неизвестна
+    assert near_edge(-0.12) < CFG.checker_near
+    assert finish.checker_distance(render(-0.12, SIM), CFG) is None
 
 
 @pytest.mark.parametrize('lateral, yaw', [(0.12, 0.0), (-0.12, 0.0), (0.0, 0.15),
@@ -175,11 +181,20 @@ def test_sim_thresholds_miss_real_zone_then_path_limit_stops():
 
 def test_checker_before_min_path_is_ignored():
     # станция началась перед самой полосой: клетки уже проехали, стоп по зоне
-    cfg = finish.FinishConfig(min_path=0.5)
+    cfg = finish.FinishConfig(min_path=0.5, checker_min_path=0.5)
     station = finish.FinishStation(cfg)
     x = drive(station, SIM, start=-0.45)
     assert 'зона' in station.note
     assert x > LINE + 0.2
+
+
+def test_checker_searched_before_zone_min_path():
+    # клетки ищутся с checker_min_path, зона — с min_path
+    cfg = finish.FinishConfig(min_path=1.2, checker_min_path=0.5)
+    station = finish.FinishStation(cfg)
+    x = drive(station, SIM, start=-0.45 - 0.5)
+    assert 'клетчатая' in station.note
+    assert abs(x - (LINE + cfg.stop_beyond)) < 0.03
 
 
 def test_bad_config_rejected():
