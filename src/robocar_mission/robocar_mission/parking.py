@@ -52,11 +52,14 @@ class ParkingConfig:
     floor_light: tuple = (60, 60)
     floor_value_ratio: float = 1.2
     floor_chroma_ratio: float = 0.7
-    gap_light: float = 0.4
+    gap_light: float = 0.3
     tape_depth: tuple = (0.15, 0.40)
     tape_hue: tuple = (16, 35)
     tape_min_saturation: int = 80
     gap_tape: float = 0.5
+    # край — граница ряда: в полосе gap_depth перед ним синего не больше gap_blue (иначе
+    # прямая прошла через клетки, например по углу ряда, когда робот смотрит на него наискось)
+    gap_blue: float = 0.3
     # столько кадров подряд для начала станции и для решения о клетке
     start_frames: int = 3
     decide_frames: int = 3
@@ -111,7 +114,7 @@ class ParkingConfig:
                 or len(pairs[6]) != 2 or len(pairs[7]) != 2:
             raise ValueError('диапазоны задаются парами (меньшее, большее)')
         if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1 \
-                or not 0 <= self.gap_tape <= 1:
+                or not 0 <= self.gap_tape <= 1 or not 0 <= self.gap_blue <= 1:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1, доли gap_* в [0, 1]')
         if min(self.floor_value_ratio, self.floor_chroma_ratio) <= 0:
             raise ValueError('отношения светлого пола к асфальту должны быть > 0')
@@ -213,7 +216,7 @@ def before_edge(mask, edge, depth, cfg, rows=6):
 
 
 def gap_light(mask, edge, cfg):
-    """Доля светлого пола в полосе перед ближним краем клеток или None, если она не видна."""
+    """Доля маски (светлый пол, синее) в полосе gap_depth перед краем клеток или None."""
     hit, inside = before_edge(mask, edge, cfg.gap_depth, cfg)
     if inside.sum() < 20:
         return None
@@ -394,8 +397,11 @@ class Parking(Station):
         ok = edge is not None and lo <= edge.distance <= hi \
             and abs(edge.angle) <= self.cfg.edge_angle
         if ok:
-            # клетки должны прилегать к полосе: остров перед ними — это не та прямая
-            ok = not island_before(obs.image, edge, self.cfg)
+            # перед краем не клетки (прямая по краю ряда, а не через него), и клетки прилегают
+            # к полосе: остров перед ними — это не та прямая
+            blue = gap_light(self.mask, edge, self.cfg)
+            ok = blue is not None and blue <= self.cfg.gap_blue \
+                and not island_before(obs.image, edge, self.cfg)
         if not ok:
             self.start_count = 0
             return False
