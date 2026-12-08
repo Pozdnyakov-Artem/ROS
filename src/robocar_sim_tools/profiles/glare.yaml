@@ -2,5 +2,5 @@
 disturb:
   ros__parameters:
     seed: 4
-    glare_strength: 0.6
+    glare_strength: 0.45
     shade: 0.12
