@@ -247,6 +247,20 @@ def test_raised_boom_with_person_at_its_foot_opens():
     assert state_of(image) == gate.OPEN
 
 
+def test_camera_noise_on_brown_zone_is_not_a_closed_boom():
+    # тёмно-коричневая зона торможения (HSV 17, 150, 78) с шумом камеры: оттенок отдельных
+    # пикселей уходит в красный
+    rng = np.random.default_rng(3)
+    brown = cv2.cvtColor(np.uint8([[[17, 150, 78]]]), cv2.COLOR_HSV2BGR)[0, 0]
+    image = np.full((480, 640, 3), ROAD, np.uint8)
+    image[205:260] = brown
+    noisy = np.clip(image + rng.normal(0, 4, image.shape), 0, 255).astype(np.uint8)
+    assert gate.red_mask(noisy, CFG)[205:260].sum() > 30  # отдельные красные пиксели есть
+    assert state_of(noisy) is None
+    boom = np.clip(boom_frame(True) + rng.normal(0, 4, image.shape), 0, 255).astype(np.uint8)
+    assert state_of(boom) == gate.CLOSED
+
+
 def test_small_red_spot_is_not_a_closed_boom():
     image = np.full((480, 640, 3), ROAD, np.uint8)
     image[250:262, 310:322] = RED  # узкое красное пятно на полу

@@ -183,6 +183,8 @@ mission:
       tall_spread: 2
       boom_min_width: 0.12
       boom_max_height: 0.08
+      # красные пятна меньше 4 пикселей — шум камеры (на тёмно-коричневой зоне торможения)
+      boom_min_blob: 4
       raised_min_elevation: 0.17
       raised_max_bearing: 0.7
       closed_pixels: 30

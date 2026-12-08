@@ -64,9 +64,11 @@ class GateConfig:
     # пикселей рядом с ним стрелой не считаются
     tall_rows: int = 2
     tall_spread: int = 2
-    # красное опущенной стрелы поперёк полосы: шире boom_min_width и не выше boom_max_height м
+    # красное опущенной стрелы поперёк полосы: шире boom_min_width и не выше boom_max_height м;
+    # пятна меньше boom_min_blob пикселей (шум камеры на тёмно-коричневом) не считаются
     boom_min_width: float = 0.12
     boom_max_height: float = 0.08
+    boom_min_blob: int = 4
     # поднятая стрела (до 0.41 м) — красное выше горизонта на raised_min_elevation рад
     # и не дальше raised_max_bearing рад от оси; флажок опущенной стрелы так высоко не виден
     raised_min_elevation: float = 0.17
@@ -127,7 +129,8 @@ class GateConfig:
         if len(self.red_hue) % 2 or not all(0 <= h <= 179 for h in self.red_hue):
             raise ValueError('red_hue задаётся парами в 0..179')
         if min(self.start_frames, self.open_frames, self.confirm_frames) < 1 \
-                or self.confirm_travel < 0 or min(self.tall_rows, self.tall_spread) < 0:
+                or self.confirm_travel < 0 or min(self.tall_rows, self.tall_spread) < 0 \
+                or self.boom_min_blob < 0:
             raise ValueError('число кадров должно быть не меньше 1, путь и строки — не меньше 0')
         if not 0 <= self.open_pixels < self.closed_pixels:
             raise ValueError('нужно 0 <= open_pixels < closed_pixels')
@@ -310,6 +313,10 @@ def boom_pixels(image, cfg, hsv=None):
     low = red[row:] & ~tall
     low[:, :left] = False
     low[:, right:] = False
+    if cfg.boom_min_blob > 1 and low.any():
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(low.astype(np.uint8))
+        small = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] < cfg.boom_min_blob)
+        low &= ~np.isin(labels, small[small > 0])
     view = BoomView(down=int(np.count_nonzero(low)), hidden=tall.any(axis=0))
     high = int(height / 2 - f * math.tan(cfg.raised_min_elevation + cfg.camera_pitch))
     up_left, up_right = sector(width, f, cfg.raised_max_bearing)
