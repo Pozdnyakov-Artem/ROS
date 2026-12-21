@@ -54,6 +54,13 @@ def stack(context):
                           parameters=[profile, {'use_sim_time': use_sim_time == 'true'}]))
         sensors = [(topic, '/disturbed' + topic) for topic in SENSORS]
         camera = '/disturbed' + camera
+    if platform == 'robot':
+        # на роботе гироскоп публикует Pixhawk (10 Гц), отдельного /imu нет
+        sensors = [('/imu', '/ap/imu/experimental/data')]
+        if LaunchConfiguration('camera').perform(context) == 'true':
+            nodes.append(Node(package='robocar_platform', executable='camera', output='screen',
+                              parameters=[{'fps': float(
+                                  LaunchConfiguration('camera_fps').perform(context))}]))
     # sim: защита пишет прямо в /cmd_vel; fake и robot: в прослойку runtime
     safety_out = [] if platform == 'sim' else [('cmd_vel', 'cmd_vel_safe')]
     nodes += [
@@ -104,6 +111,9 @@ def generate_launch_description():
         # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, real_blind,
         # glare, sensors — профиль узла disturb, контур слушает /disturbed/...
         DeclareLaunchArgument('disturb', default_value='off'),
+        # platform:=robot: свой узел камеры (USB, MJPG 640x480) -> /camera/image_raw
+        DeclareLaunchArgument('camera', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('camera_fps', default_value='15'),
     ]
     try:
         sim_launch = os.path.join(get_package_share_directory('robot_bringup'), 'launch',

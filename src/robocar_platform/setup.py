@@ -26,6 +26,7 @@ setup(
         'console_scripts': [
             'platform = robocar_platform.node:main',
             'fake_runtime = robocar_platform.fake_runtime:main',
+            'camera = robocar_platform.camera:main',
         ],
     },
 )

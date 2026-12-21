@@ -1,0 +1,52 @@
+# Скрипты для настоящего robocar
+
+Запускаются на Orange Pi из `~/team_ws/src/team/tools/robot/`. Нужны Agent, лидар и
+`robocar_runtime` из руководства курса и собранный `~/team_ws`.
+
+| Скрипт | Что делает |
+|---|---|
+| `robot_up.sh` | tmux `robot`: Agent (`/dev/ttyS3`), лидар C1 (`/dev/ttyS0`), runtime, окно `control` с набранной командой стека |
+| `ap_profile.sh show` | читает параметры Pixhawk: EKF, origin, привод, реле, энкодеры (ничего не меняет) |
+| `ap_profile.sh ekf` | EKF без GPS и origin площадки по разделу «Первичная настройка EKF и origin» |
+| `ap_profile.sh drive` | профиль привода по разделу «Прямолинейный пуск на стенде» |
+| `ap_profile.sh wenc` | масштаб энкодеров эталонного робота (3438, 0.0425 м) |
+| `push_test.py` | проверка энкодеров: робота толкают рукой, печатается путь по `/odom` |
+| `bench_test.py [all]` | стенд: Guided, prearm, Arm, импульс 0.1 м/с 2 с (с `all` — ещё назад и повороты) |
+| `arm.sh` / `arm.sh off` | вооружить перед заездом / снять вооружение и Hold |
+| `mavlink_usb.py` | MAVLink по кабелю Micro-USB: параметры, `outputs` (ШИМ на MAIN), `motortest` |
+| `ap_log.py` | разбор журнала Pixhawk `*.BIN`: режимы, сообщения, ШИМ моторов (RCOU), газ (THR) |
+
+## Порядок первой проверки
+
+1. `tools/robot/robot_up.sh`; `ros2 topic hz /scan` (~10 Гц), `/ap/status` приходит.
+2. `tools/robot/ap_profile.sh show > ~/ap_before.txt` — сохранить, что было.
+3. `tools/robot/ap_profile.sh ekf`, затем `sudo systemctl poweroff -i` и выключить/включить
+   питание (origin и EKF применяются после перезагрузки Pixhawk). Снова `robot_up.sh` и
+   `ros2 topic echo /ap/gps_global_origin/filtered --once --qos-reliability best_effort`.
+4. Safety мигает, `python3 tools/robot/push_test.py 40` и толкнуть робота вперёд на 1 м по
+   рулетке. Ждём путь около +1.00 м. Сильно другое — `ap_profile.sh wenc`, перезагрузка,
+   повторить; минус — энкодеры считают назад.
+5. Колёса вывешены, Safety горит постоянно: `python3 tools/robot/bench_test.py`. Колёса должны
+   крутиться вперёд и через 2 с остановиться. Потом `bench_test.py all`.
+   Если runtime пишет `Discontinuous AP pose` — перезапустить runtime в окне `bringup`.
+6. Пол: `ros2 topic hz /camera/image_raw` после запуска стека (~15 Гц), остановы по Safety,
+   по закрытой камере и по препятствию.
+
+## Если колёса не крутятся
+
+Нужно понять, даёт ли Pixhawk газ. Два способа:
+
+- Журнал: Pixhawk пишет его, пока вооружён. Выключить робота, вынуть microSD из Pixhawk,
+  через картридер скопировать последние `APM/LOGS/*.BIN`, вставить карту обратно;
+  `python3 tools/robot/ap_log.py 000000NN.BIN`. В RCOU C1/C3 больше 1000 во время импульса —
+  газ есть, дело в силовой части (питание драйверов HW-039, провода MAIN1–MAIN4, моторы).
+  Всё время около 1000 — газ не даётся: смотреть THR (DesSpeed, Speed) и MSG.
+- Кабель Micro-USB (с данными) Pixhawk -> USB Orange Pi: `python3 tools/robot/mavlink_usb.py
+  outputs 10` во время `bench_test.py`, или `mavlink_usb.py motortest 1350` (Safety горит,
+  колёса вывешены) — тест мотора мимо EKF и ROS.
+
+## Заезд
+
+`arm.sh` (Safety горит постоянно), в окне `control` Enter: стек ждёт зелёный светофор.
+Прослойка `robocar_platform` сама включает Guided и управление после плановых остановок.
+После заезда `arm.sh off`, Safety — чтобы мигала.
