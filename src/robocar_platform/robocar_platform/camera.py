@@ -1,8 +1,7 @@
-"""Камера настоящего robocar: USB-камера через OpenCV (V4L2, MJPG) -> /camera/image_raw, bgr8.
+"""Камера настоящего robocar: USB-камера через OpenCV (V4L2, MJPG) -> /camera/image_raw, bgr8."""
 
-На роботе драйвера камеры в пакетах курса нет, а наш стек слушает /camera/image_raw.
-Камера по умолчанию отдаёт 90 кадров/с; просим fps и дополнительно прореживаем сами.
-"""
+# На роботе драйвера камеры в пакетах курса нет, а наш стек слушает /camera/image_raw.
+# Камера по умолчанию отдаёт 90 кадров/с; просим fps и дополнительно прореживаем сами.
 import threading
 import time
 
@@ -30,8 +29,12 @@ class Camera(Node):
         self.thread.start()
         self.create_timer(10.0, self.report)
 
-    def open(self):
-        cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+    def open_camera(self):
+        # V4L2 в OpenCV открывает устройство только по номеру: /dev/video0 -> 0
+        source = self.device
+        if isinstance(source, str) and source.startswith('/dev/video') and source[10:].isdigit():
+            source = int(source[10:])
+        cap = cv2.VideoCapture(source, cv2.CAP_V4L2)
         if not cap.isOpened():
             return None
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
@@ -51,7 +54,7 @@ class Camera(Node):
         last = 0.0
         while self.running and rclpy.ok():
             if cap is None:
-                cap = self.open()
+                cap = self.open_camera()
                 if cap is None:
                     self.get_logger().warning(f'не открылась {self.device}, повтор через 1 с')
                     time.sleep(1.0)
