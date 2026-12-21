@@ -14,6 +14,8 @@
 | `bench_test.py [all]` | стенд: Guided, prearm, Arm, импульс 0.1 м/с 2 с (с `all` — ещё назад и повороты) |
 | `arm.sh` / `arm.sh off` | вооружить перед заездом / снять вооружение и Hold |
 | `mavlink_usb.py` | MAVLink по кабелю Micro-USB: параметры, `outputs` (ШИМ на MAIN), `motortest` |
+| `track_capture.sh СЕК N` | запись камеры без ROS в `~/calib_frames/<время>/` (каждый N-й кадр в jpg) |
+| `cam_calib.py` | калибровка камеры по доске 9×6 / 25 мм из кадров `track_capture.sh` (доску держать в руках перед камерой) |
 | `ap_log.py` | разбор журнала Pixhawk `*.BIN`: режимы, сообщения, ШИМ моторов (RCOU), газ (THR) |
 
 ## Порядок первой проверки
