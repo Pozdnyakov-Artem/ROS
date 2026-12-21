@@ -5,7 +5,9 @@ TELEM1 занят DDS, поэтому для диагностики привод
     python3 mavlink_usb.py get NAME [NAME ...]    # прочитать параметры
     python3 mavlink_usb.py set NAME=VALUE ...     # записать (только Disarmed)
     python3 mavlink_usb.py outputs [секунд]       # SERVO_OUTPUT_RAW: что Pixhawk выдаёт на MAIN1..8
-    python3 mavlink_usb.py motortest [PWM]        # MAV_CMD_DO_MOTOR_TEST: левый, потом правый, по 2 с
+    python3 mavlink_usb.py motortest pct 30       # MAV_CMD_DO_MOTOR_TEST в процентах (с реле, MOT_THR_MAX)
+    python3 mavlink_usb.py motortest pct -30      # то же назад (проверка реле направления)
+    python3 mavlink_usb.py motortest pwm 1350     # прямой PWM на выход, мимо реле (если pct отклонён)
 Колёса вывешены, Safety горит постоянно (для motortest).
 """
 import glob
@@ -153,13 +155,18 @@ def main():
         command(fd, 511, 36.0, 200000.0)
         show(read_msgs(fd, float(sys.argv[2]) if len(sys.argv) > 2 else 10.0), outputs=True)
     elif what == 'motortest':
-        # тип 1 — прямой PWM (без проверки калибровки RC): 1000 — 0 %, 1900 — 90 % заполнения
-        pwm = float(sys.argv[2]) if len(sys.argv) > 2 else 1350.0
+        # тип 0 — проценты (через реле направления и MOT_THR_MAX; Rover может потребовать
+        # калибровку RC), тип 1 — прямой PWM без проверки RC: 1000 — 0 %, 1900 — 90 % заполнения
+        kind = sys.argv[2] if len(sys.argv) > 2 else 'pct'
+        if kind == 'pwm':
+            ttype, value = 1.0, float(sys.argv[3]) if len(sys.argv) > 3 else 1350.0
+        else:
+            ttype, value = 0.0, float(sys.argv[3]) if len(sys.argv) > 3 else 30.0
         command(fd, 511, 36.0, 200000.0)
         # Rover: 3 — левый привод (ThrottleLeft), 4 — правый (ThrottleRight)
         for motor, name in ((3, 'левый'), (4, 'правый')):
-            print(f'--- {name} мотор, PWM {pwm:.0f} на 2 с')
-            command(fd, 209, float(motor), 1.0, pwm, 2.0, 1.0)
+            print(f'--- {name} мотор, {kind} {value:.0f} на 2 с')
+            command(fd, 209, float(motor), ttype, value, 2.0, 1.0)
             show(read_msgs(fd, 3.0), outputs=True)
     else:
         sys.exit(__doc__)

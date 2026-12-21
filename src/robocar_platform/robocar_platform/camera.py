@@ -59,8 +59,8 @@ class Camera(Node):
                     self.get_logger().warning(f'не открылась {self.device}, повтор через 1 с')
                     time.sleep(1.0)
                     continue
-            ok, frame = cap.read()
-            if not ok or frame is None:
+            # grab() без декодирования: лишние кадры камеры (до 90 к/с) не тратят процессор
+            if not cap.grab():
                 self.get_logger().warning('кадр не прочитан, переоткрываю камеру')
                 cap.release()
                 cap = None
@@ -68,6 +68,9 @@ class Camera(Node):
                 continue
             now = time.monotonic()
             if now - last < period * 0.9:
+                continue
+            ok, frame = cap.retrieve()
+            if not ok or frame is None:
                 continue
             last = now
             if frame.shape[1] != self.width or frame.shape[0] != self.height:

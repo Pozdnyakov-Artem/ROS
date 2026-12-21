@@ -12,7 +12,7 @@ import sys
 
 HEAD = b'\xa3\x95'
 FMT_TYPE = 128
-CHARS = {'a': '32h', 'b': 'b', 'B': 'B', 'h': 'h', 'H': 'H', 'i': 'i', 'I': 'I', 'f': 'f',
+CHARS = {'a': '64s', 'b': 'b', 'B': 'B', 'h': 'h', 'H': 'H', 'i': 'i', 'I': 'I', 'f': 'f',
          'd': 'd', 'n': '4s', 'N': '16s', 'Z': '64s', 'c': 'h', 'C': 'H', 'e': 'i', 'E': 'I',
          'L': 'i', 'M': 'B', 'q': 'q', 'Q': 'Q', 'g': 'e'}
 SCALE = {'c': 0.01, 'C': 0.01, 'e': 0.01, 'E': 0.01, 'L': 1e-7}
@@ -59,6 +59,7 @@ def read(path):
 def summary(path):
     rcou = []
     thr = []
+    guip = 0
     for name, m in read(path):
         t = m.get('TimeUS', 0) / 1e6
         if name == 'MODE':
@@ -76,6 +77,8 @@ def summary(path):
             rcou.append((t, m.get('C1'), m.get('C2'), m.get('C3'), m.get('C4')))
         elif name == 'THR':
             thr.append((t, m))
+        elif name == 'GUIP':
+            guip += 1
     if rcou:
         c1 = [r[1] for r in rcou]
         c3 = [r[3] for r in rcou]
@@ -87,11 +90,16 @@ def summary(path):
         if not busy:
             print('  газа на MAIN1/MAIN3 не было ни разу (всё около 1000)')
     if thr:
+        nan = [x for x in thr if x[1].get('Speed') != x[1].get('Speed')]
+        out = [x[1].get('ThrOut', 0) or 0 for x in thr]
         moving = [x for x in thr if abs(x[1].get('DesSpeed', 0) or 0) > 0.01]
-        print(f'THR: записей {len(thr)}, с ненулевой желаемой скоростью {len(moving)}')
-        for t, m in moving[:20]:
+        print(f'THR: записей {len(thr)}; Speed=NaN (нет оценки скорости — газ 0) в {len(nan)}; '
+              f'ThrOut {min(out):.2f}..{max(out):.2f}; DesSpeed != 0 в {len(moving)}')
+        shown = moving if moving else [x for x in thr if abs(x[1].get('ThrOut', 0) or 0) > 0.01]
+        for t, m in shown[:20]:
             print(f'  {t:8.2f} ' + ' '.join(f'{k}={v:.3f}' if isinstance(v, float) else f'{k}={v}'
                                             for k, v in m.items() if k != 'TimeUS'))
+    print(f'GUIP (команды Guided): {guip}')
 
 
 def main():

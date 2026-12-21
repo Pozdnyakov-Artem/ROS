@@ -181,6 +181,9 @@ class MissionNode(Node):
     def on_imu(self, msg):
         t = seconds(msg.header.stamp)
         w = msg.angular_velocity.z
+        # гироскоп Pixhawk (/ap/imu/experimental/data) приходит в base_link_ned: z вниз
+        if msg.header.frame_id.endswith('_ned'):
+            w = -w
         # смещение нуля гироскопа оцениваем, пока робот стоит
         if self.standing:
             self.gyro_bias += 0.02 * (w - self.gyro_bias)

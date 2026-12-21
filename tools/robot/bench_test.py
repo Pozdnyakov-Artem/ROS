@@ -68,7 +68,7 @@ class Bench(Node):
         r = self.call(self.mode, ModeSwitch.Request(mode=15))
         self.spin_for(0.8)
         if r is None or not r.status:
-            print(f'[{name}] Guided не включился: {r}')
+            print(f'[{name}] Guided не включился: {r}; {self.state()}')
             return False
         rd = self.call(self.ready, Trigger.Request())
         if not rd or not rd.success:
@@ -117,17 +117,22 @@ def main():
         print('arm:', ar.result if ar else None)
         n.spin_for(2.0)
     print('перед шагами:', n.state())
-    for name, v, w in steps:
-        if not n.step(name, v, w):
-            break
+    try:
+        for name, v, w in steps:
+            if not n.step(name, v, w):
+                break
+            n.spin_for(1.0)
+    except KeyboardInterrupt:
+        print('прервано — останавливаю')
+    finally:
+        # всегда: выключить управление, снять вооружение, Hold
+        n.call(n.enable, SetBool.Request(data=False))
+        n.spin_for(0.5)
+        n.call(n.arm, ArmMotors.Request(arm=False))
+        n.call(n.mode, ModeSwitch.Request(mode=4))
         n.spin_for(1.0)
-    n.call(n.enable, SetBool.Request(data=False))
-    n.spin_for(0.5)
-    n.call(n.arm, ArmMotors.Request(arm=False))
-    n.call(n.mode, ModeSwitch.Request(mode=4))
-    n.spin_for(1.0)
-    print('конец:', n.state())
-    rclpy.shutdown()
+        print('конец:', n.state())
+        rclpy.shutdown()
 
 
 if __name__ == '__main__':

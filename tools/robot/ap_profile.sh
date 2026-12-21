@@ -6,7 +6,6 @@
 #   tools/robot/ap_profile.sh drive    — профиль привода для стенда
 #   tools/robot/ap_profile.sh wenc     — масштаб энкодеров как у эталонного робота (3438, 0.0425)
 # Запись только в Disarmed. Agent должен быть запущен. Не больше 8 параметров за вызов.
-set -e
 source /opt/ros/lyrical/setup.bash
 source ~/ardu_ws/install/setup.bash
 export ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-23}
@@ -54,9 +53,14 @@ set_params() {
     done
     local joined
     joined=$(IFS=,; echo "${items[*]}")
-    timeout 20 ros2 service call /ap/set_parameters rcl_interfaces/srv/SetParameters \
-        "{parameters: [$joined]}" 2>&1 | grep -o -E 'successful=[A-Za-z]+' | tr '\n' ' '
-    echo
+    local res
+    res=$(timeout 20 ros2 service call /ap/set_parameters rcl_interfaces/srv/SetParameters \
+        "{parameters: [$joined]}" 2>&1 | grep -o -E 'successful=[A-Za-z]+' | tr '\n' ' ')
+    if [ -z "$res" ]; then
+        echo 'ОШИБКА: /ap/set_parameters не ответил (Agent запущен? домен?)'
+        exit 1
+    fi
+    echo "$res"
 }
 
 armed() {
@@ -79,8 +83,10 @@ show() {
 }
 
 need_disarmed() {
-    if [ "$(armed)" = "true" ]; then
-        echo "Pixhawk вооружён — сначала Disarm: ros2 service call /ap/arm_motors ardupilot_msgs/srv/ArmMotors '{arm: false}'"
+    local a
+    a=$(armed)
+    if [ "$a" != "false" ]; then
+        echo "Pixhawk вооружён или /ap/status не пришёл (armed=$a) — нужен Disarmed: tools/robot/arm.sh off"
         exit 1
     fi
 }
