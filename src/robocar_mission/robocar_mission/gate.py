@@ -104,10 +104,11 @@ class GateConfig:
     # ищем шлагбаум ещё rearm_path м
     blind_wait: float = 6.0
     # поднятую стрелу можно и не увидеть (засветка от окна, стрела ушла вбок): едем и тогда,
-    # когда clear_wait с подряд от красного опущенной стрелы осталось не больше clear_share
-    # и её место не закрыто высоким предметом
+    # когда clear_wait с подряд от красного опущенной стрелы осталось не больше clear_share,
+    # остаток уже boom_min_width (основание стрелы, а не она сама) и её место не закрыто
+    # высоким предметом
     clear_wait: float = 4.0
-    clear_share: float = 0.1
+    clear_share: float = 0.3
     rearm_path: float = 3.0
 
     def validate(self):
@@ -424,7 +425,8 @@ class GateStation(Station):
         view = boom_pixels(image, self.cfg, hsv)
         state = boom_state(view, self.cfg, self.boom_cols)
         by_boom = None
-        gone = view.down <= self.cfg.clear_share * self.closed_down
+        gone = view.down <= self.cfg.clear_share * self.closed_down \
+            and (view.width or 0.0) < self.cfg.boom_min_width
         self.clear = state != CLOSED and gone and not boom_hidden(view, self.cfg, self.boom_cols)
         if state == CLOSED:
             self.closed_down = max(self.closed_down, view.down)

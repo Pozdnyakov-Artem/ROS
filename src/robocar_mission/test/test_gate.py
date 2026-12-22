@@ -592,6 +592,19 @@ def test_goes_when_boom_is_gone_but_raised_one_is_not_seen():
     assert linear > 0 and run.station.phase == gate.PASS
 
 
+def test_base_of_raised_boom_does_not_look_like_closed_one():
+    # наклон камеры задан неточно: красное основание поднятой стрелы оказалось ниже горизонта
+    run = waiting(boom_frame(True))
+    base = np.full((480, 640, 3), ROAD, np.uint8)
+    row = np.flatnonzero(gate.red_mask(boom_frame(True), CFG).any(axis=1))[-1]
+    base[row - 5:row + 1, 383:387] = RED
+    view = gate.boom_pixels(base, CFG)
+    assert CFG.open_pixels < view.down < CFG.closed_pixels
+    for _ in range(int(CFG.clear_wait / 0.1) + 2):
+        linear, _ = run.step(base)
+    assert linear > 0
+
+
 def test_waits_while_person_hides_the_boom():
     run = waiting(boom_frame(True))
     person = upright(np.full((480, 640, 3), ROAD, np.uint8), 200, 460, 60, 300)
