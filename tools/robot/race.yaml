@@ -11,6 +11,6 @@ lane_controller:
     search_rate: 0.3
 mission:
   ros__parameters:
-    # быстрее 0.25 м/с runtime не пустит
-    runup_speed: 0.23
+    # зелёную зону надо пройти быстрее 12 с; быстрее 0.25 м/с runtime не пустит
+    runup_speed: 0.24
     construction.max_angular: 0.6

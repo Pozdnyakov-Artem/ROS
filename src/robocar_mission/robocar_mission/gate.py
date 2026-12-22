@@ -103,6 +103,11 @@ class GateConfig:
     # дальше (это была не стоп-линия, или стрелу не различить, а судья её уже поднял) и
     # ищем шлагбаум ещё rearm_path м
     blind_wait: float = 6.0
+    # поднятую стрелу можно и не увидеть (засветка от окна, стрела ушла вбок): едем и тогда,
+    # когда clear_wait с подряд от красного опущенной стрелы осталось не больше clear_share
+    # и её место не закрыто высоким предметом
+    clear_wait: float = 4.0
+    clear_share: float = 0.1
     rearm_path: float = 3.0
 
     def validate(self):
@@ -112,13 +117,15 @@ class GateConfig:
                     self.boom_min_width, self.boom_max_height, self.confirm_tolerance,
                     self.start_distance, self.approach_speed, self.stop_gap,
                     self.pass_distance, self.line_to_boom, self.blind_wait, self.rearm_path,
+                    self.clear_wait,
                     self.line_boom_tolerance, self.confirm_max_turn)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('геометрия, скорость и дистанции шлагбаума должны быть > 0')
         if not 0 < self.line_min_fraction <= 1 or not 0 <= self.confirm_share <= 1 \
-                or not 0 <= self.edge_sharpness <= 1 or not 0 <= self.hidden_share <= 1:
-            raise ValueError('доли line_min_fraction, confirm_share, edge_sharpness, hidden_share '
-                             'вне [0, 1]')
+                or not 0 <= self.edge_sharpness <= 1 or not 0 <= self.hidden_share <= 1 \
+                or not 0 <= self.clear_share < 1:
+            raise ValueError('доли line_min_fraction, confirm_share, edge_sharpness, hidden_share, '
+                             'clear_share вне [0, 1]')
         if not 0 <= self.line_min_thickness < self.line_max_thickness:
             raise ValueError('нужно 0 <= line_min_thickness < line_max_thickness')
         if not 0 <= self.line_max_angle < 1.0:
@@ -347,11 +354,13 @@ def boom_state(view, cfg, cols=None):
             and view.height <= cfg.boom_max_height:
         return CLOSED
     if view.down <= cfg.open_pixels and view.up >= cfg.raised_pixels:
-        if cols is not None and view.hidden is not None \
-                and view.hidden[cols[0]:cols[1]].mean() > cfg.hidden_share:
-            return None
-        return OPEN
+        return None if boom_hidden(view, cfg, cols) else OPEN
     return None
+
+
+def boom_hidden(view, cfg, cols):
+    return cols is not None and view.hidden is not None \
+        and bool(view.hidden[cols[0]:cols[1]].mean() > cfg.hidden_share)
 
 
 def boom_distance(bottom, height, width, cfg):
@@ -389,6 +398,7 @@ class GateStation(Station):
         # путь, на котором передний край дойдёт до ближней кромки линии
         self.line_path = None
         self.boom = None
+        self.clear = False
         # столбцы кадра, где опущенную стрелу видели последний раз; оценки положения линии
         # на пути по опущенной стреле: (путь кадра, положение)
         self.boom_cols = None
@@ -396,6 +406,10 @@ class GateStation(Station):
         self.seen = 0
         self.opened = 0
         self.closed_seen = False
+        # пиксели опущенной стрелы (наибольшее) и сколько секунд подряд её не видно
+        self.closed_down = 0
+        self.clear_since = None
+        self.clear_time = 0.0
         self.wait_since = None
         self.seek_from = None
         self.note = ''
@@ -410,7 +424,10 @@ class GateStation(Station):
         view = boom_pixels(image, self.cfg, hsv)
         state = boom_state(view, self.cfg, self.boom_cols)
         by_boom = None
+        gone = view.down <= self.cfg.clear_share * self.closed_down
+        self.clear = state != CLOSED and gone and not boom_hidden(view, self.cfg, self.boom_cols)
         if state == CLOSED:
+            self.closed_down = max(self.closed_down, view.down)
             self.boom_cols = view.cols
             by_boom = boom_line_distance(view.bottom, image.shape[0], image.shape[1], self.cfg)
         return lines, state, by_boom
@@ -476,6 +493,11 @@ class GateStation(Station):
         self.opened = self.opened + 1 if self.boom == OPEN and at_line else 0
         if self.boom == CLOSED:
             self.closed_seen = True
+        if not self.clear:
+            self.clear_since = None
+        elif self.clear_since is None:
+            self.clear_since = obs.now
+        self.clear_time = 0.0 if self.clear_since is None else obs.now - self.clear_since
         if self.phase in (None, SEEK, APPROACH):
             if self.confirmed is not None:
                 self.line_path = self.confirmed
@@ -523,7 +545,8 @@ class GateStation(Station):
                 self.wait_since = obs.now
         elif self.phase == WAIT:
             expected = self.boom_line()
-            if self.opened >= cfg.open_frames:
+            if self.opened >= cfg.open_frames \
+                    or self.closed_seen and self.clear_time >= cfg.clear_wait:
                 self.phase = PASS
             elif expected is not None \
                     and obs.path < expected - cfg.stop_gap - cfg.line_boom_tolerance:

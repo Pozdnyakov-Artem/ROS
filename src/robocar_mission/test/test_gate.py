@@ -565,6 +565,46 @@ def test_closed_boom_at_line_waits_without_limit():
         assert run.step((0.15, None, None)) == (0.0, 0.0)
 
 
+def waiting(image):
+    """Станция с настоящим разбором кадра: подъехали и встали перед опущенной стрелой."""
+    run = Run(gate.GateStation(CFG))
+    assert not run.start(image)
+    assert run.start(image)
+    for _ in range(200):
+        run.step(image, advance=0.05)
+        if run.station.phase == gate.WAIT:
+            return run
+    raise AssertionError('не доехали до линии')
+
+
+def test_goes_when_boom_is_gone_but_raised_one_is_not_seen():
+    run = waiting(boom_frame(True))
+    empty = np.full((480, 640, 3), ROAD, np.uint8)
+    steps = int(CFG.clear_wait / 0.1)
+    for _ in range(steps - 1):
+        assert run.step(empty) == (0.0, 0.0)
+    # стрела мелькнула снова: отсчёт сначала
+    assert run.step(boom_frame(True)) == (0.0, 0.0)
+    for _ in range(steps - 1):
+        assert run.step(empty) == (0.0, 0.0)
+    for _ in range(3):
+        linear, _ = run.step(empty)
+    assert linear > 0 and run.station.phase == gate.PASS
+
+
+def test_waits_while_person_hides_the_boom():
+    run = waiting(boom_frame(True))
+    person = upright(np.full((480, 640, 3), ROAD, np.uint8), 200, 460, 60, 300)
+    for _ in range(int(3 * CFG.clear_wait / 0.1)):
+        assert run.step(person) == (0.0, 0.0)
+
+
+def test_missing_frames_do_not_count_as_raised_boom():
+    run = waiting(boom_frame(True))
+    for _ in range(int(3 * CFG.clear_wait / 0.1)):
+        assert run.step(None) == (0.0, 0.0)
+
+
 def test_bad_gate_config_rejected():
     with pytest.raises(ValueError):
         gate.GateConfig(stop_gap=0.9).validate()
