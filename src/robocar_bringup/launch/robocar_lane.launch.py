@@ -34,7 +34,7 @@ def stack(context):
         use_sim_time = 'false' if platform == 'robot' else 'true'
     # калибровка цветов с трассы (tools/calib/fit.py) поверх config
     calib = LaunchConfiguration('calib').perform(context)
-    params = [config] + ([os.path.expanduser(calib)] if calib else []) \
+    params = [config] + [os.path.expanduser(p) for p in calib.split(',') if p] \
         + [{'use_sim_time': use_sim_time == 'true'}]
     limits = LaunchConfiguration('runtime_limits').perform(context)
     # пределы скорости r6 действуют на роботе и в имитации runtime_limits:=r6
@@ -95,7 +95,7 @@ def generate_launch_description():
                           'robocar.yaml')
     actions = [
         DeclareLaunchArgument('config', default_value=config),
-        # файл с порогами цветов поверх config (пусто — без него)
+        # файлы поверх config через запятую, поздний важнее (пусто — без них)
         DeclareLaunchArgument('calib', default_value=''),
         DeclareLaunchArgument('use_sim_time', default_value='auto',
                               choices=['auto', 'true', 'false']),

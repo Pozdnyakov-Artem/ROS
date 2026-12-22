@@ -5,14 +5,6 @@ lane_controller:
     speed: 0.10
     turn_speed: 0.08
     max_angular: 0.3
-    # цвета настоящей трассы (кадры 21.12, старт, свет из окон): жёлтая лента почти бежевая.
-    # blue_gain работает в пределах 0.78..0.88
-    blue_gain: 0.83
-    yellow_contrast: 10.0
-    yellow_relative: 0.05
-    yellow_min_yellow: 0.18
-    white_max_yellow: 0.15
-    yellow_lower: [8, 40, 100]
 mission:
   ros__parameters:
     start_state: CRUISE

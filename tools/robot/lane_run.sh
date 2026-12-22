@@ -39,7 +39,7 @@ if [ "$SEC" != look ]; then
     BAG=$!
 fi
 export FASTDDS_DEFAULT_PROFILES_FILE=$PWD/fastdds.xml
-ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$PWD/lane_only.yaml" >/tmp/stack.log 2>&1 &
+ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$PWD/track.yaml,$PWD/lane_only.yaml" >/tmp/stack.log 2>&1 &
 STACK=$!
 if [ "$SEC" = look ]; then
     sleep 5; python3 grab.py; exit 0
