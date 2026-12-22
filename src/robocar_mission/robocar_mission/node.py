@@ -82,6 +82,7 @@ class MissionNode(Node):
         # для каждой станции: не раньше пути от старта и не раньше пути после предыдущей, м
         self.declare_parameter('station_min_path', [0.0])
         self.declare_parameter('station_gap', [0.0])
+        self.declare_parameter('station_give_up', [0.0])
         # лидар на robocar: 0.130 м позади оси колёс, повёрнут на pi
         self.declare_parameter('laser_x', -0.130)
         self.declare_parameter('laser_yaw', math.pi)
@@ -97,9 +98,11 @@ class MissionNode(Node):
         gaps = [float(v) for v in get('station_gap').value][:len(stations)]
         min_paths += [0.0] * (len(stations) - len(min_paths))
         gaps += [0.0] * (len(stations) - len(gaps))
+        give_up = [float(v) for v in get('station_give_up').value][:len(stations)]
+        give_up += [0.0] * (len(stations) - len(give_up))
         self.brake_cfg = declare_config(self, 'brake', brake.BrakeConfig)
         self.mission = mission.Mission(self.mission_cfg, stations, get('start_state').value,
-                                       min_paths, gaps, self.brake_cfg)
+                                       min_paths, gaps, self.brake_cfg, give_up)
         self.laser = (float(get('laser_x').value), float(get('laser_yaw').value))
 
         self.obs = mission.Observation(now=0.0)
@@ -136,6 +139,10 @@ class MissionNode(Node):
                 extra += ', ' + self.mission.brake_note
             self.get_logger().info(f'состояние {state}{extra}')
             self.last_state = state
+        while self.mission.missed:
+            name = self.mission.missed.pop(0)
+            self.get_logger().warning(f'станция {name} не найдена, пропущена, '
+                                      f'путь {self.mission.path:.2f} м')
         # станция может описать, что она сейчас делает
         note = getattr(self.mission.active, 'note', '')
         if note and note != self.last_note:

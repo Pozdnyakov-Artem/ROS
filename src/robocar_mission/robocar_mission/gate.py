@@ -491,7 +491,7 @@ class GateStation(Station):
 
     def lane(self, obs, speed):
         if obs.lane_linear <= 0.0:
-            return 0.0, 0.0  # регулятор потерял полосу
+            return 0.0, obs.lane_angular  # полоса потеряна: стоим или ищем
         return min(obs.lane_linear, speed), obs.lane_angular
 
     def rearm(self, obs):

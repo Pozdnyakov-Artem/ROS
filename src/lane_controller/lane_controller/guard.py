@@ -13,6 +13,11 @@ GRID = 0.01
 STEPS = 41
 # на сколько отрезков делится проверяемый путь
 SAMPLES = 12
+# лента или буква: до какой дальности смотреть на форму, м; какой длины должна быть лента,
+# если её выбрал детектор (или она жёлтая) и если это просто белое у края кадра
+SHAPE_REACH = 0.8
+MIN_LENGTH = 0.12
+MIN_LENGTH_WHITE = 0.35
 
 
 @dataclass(frozen=True)
@@ -53,8 +58,18 @@ def across(points):
             and math.sqrt(max(values[0], 0.0)) <= max(0.02, 0.2 * math.sqrt(values[1])))
 
 
-def floor_points(mask, roi, cfg, right, guard):
+def tape_like(points, tape_width, length):
+    """Длинная и тонкая полоса; буква или стрелка на дороге короче и толще."""
+    if len(points) < 5:
+        return False
+    extent = math.hypot(*np.ptp(points, axis=0))
+    return extent >= length and len(points) * GRID ** 2 <= 2.0 * tape_width * extent
+
+
+def floor_points(mask, roi, cfg, right, guard, chain=(), sure=True):
     """Точки ленты на полу в осях робота (x вперёд от оси колёс, y влево), по клеткам GRID."""
+    # chain — точки границы (столбец, строка), которую выбрал детектор; sure — цвет ленты
+    # надёжен (жёлтый): белыми на дороге бывают и буквы, и стрелки
     # Граница рядом с роботом уходит за боковой край кадра: левая за левый, правая за правый.
     # Блики, стрелки и лента соседней полосы до своего края не достают и границей не считаются.
     top, bottom = roi
@@ -65,6 +80,8 @@ def floor_points(mask, roi, cfg, right, guard):
     side = x0 + stats[:, cv2.CC_STAT_WIDTH] == width if right else x0 == 0
     f = width / (2.0 * np.tan(cfg.camera_hfov / 2.0))
     c, s = np.cos(cfg.camera_pitch), np.sin(cfg.camera_pitch)
+    chosen = {labels[int(y) - top, int(x)] for x, y in chain
+              if top <= y < bottom and 0 <= x < width}
     found = [np.zeros((0, 2))]
     for label in range(1, count):
         if not side[label]:
@@ -74,10 +91,14 @@ def floor_points(mask, roi, cfg, right, guard):
         below = k * c + s > 1e-3
         forward = cfg.camera_height * (c - k * s) / np.where(below, k * c + s, 1.0)
         lateral = (xs - (width - 1) / 2) / f * (c * forward + s * cfg.camera_height)
-        keep = below & (forward <= guard.guard_reach + 0.1)
+        keep = below & (forward <= SHAPE_REACH)
         points = np.c_[forward[keep] + guard.guard_camera_x, -lateral[keep]]
         points = np.unique(np.rint(points / GRID), axis=0) * GRID
-        if not across(points):
+        length = MIN_LENGTH if sure or label in chosen else MIN_LENGTH_WHITE
+        if not tape_like(points, cfg.tape_width_m, length):
+            continue
+        points = points[points[:, 0] <= guard.guard_camera_x + guard.guard_reach + 0.1]
+        if len(points) and not across(points):
             found.append(points)
     return np.vstack(found)
 
@@ -160,12 +181,16 @@ class Guard:
         """Обновить ленты по маскам кадра; что камера видит сейчас, берётся из кадра."""
         guard = self.config
         masks = (result.yellow, result.white) if cfg.yellow_left else (result.white, result.yellow)
+        # границы, выбранные детектором; у одиночной линии вторая граница — не лента, а расчёт
+        chains = ([p[:2] for p in result.pairs] if result.mode in ('pair', 'left') else [],
+                  [p[2:] for p in result.pairs] if result.mode in ('pair', 'right') else [])
         fresh = []
         for old, mask, right in ((self.left, masks[0], False), (self.right, masks[1], True)):
             keep = (stamp - old[:, 2] <= guard.guard_memory) & (old[:, 0] > -0.05)
             if keep.any():
                 keep &= ~in_view(old, mask.shape, result.roi, cfg, guard)
-            seen = floor_points(mask, result.roi, cfg, right, guard)
+            seen = floor_points(mask, result.roi, cfg, right, guard, chains[right],
+                                sure=right != cfg.yellow_left)
             points = np.vstack((np.c_[seen, np.full(len(seen), stamp)], old[keep]))
             # одна точка на клетку: первой идёт увиденная сейчас
             _, first = np.unique(np.rint(points[:, :2] / GRID), axis=0, return_index=True)

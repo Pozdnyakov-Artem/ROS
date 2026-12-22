@@ -146,6 +146,26 @@ def test_station_waits_for_min_path_and_gap_in_full_run():
     assert m.state == 'B'
 
 
+def test_missed_station_does_not_block_the_next_one():
+    a, b = FakeStation('A', 99.0, 1), FakeStation('B', 0.0, 1)
+    m = mission.Mission(CFG, [a, b], gaps=[0.0, 2.0], give_up=[4.0, 0.0])
+    m.base = mission.CRUISE
+    m.path = 3.9
+    assert m.step(obs(0.0, 0.09, 0.0)) == (0.09, 0.0)
+    m.path = 4.0  # A так и не узнали: пропускаем, B — не раньше чем через 2 м
+    assert m.step(obs(0.1, 0.09, 0.0)) == (0.09, 0.0)
+    assert m.missed == ['A']
+    m.path = 6.0
+    assert m.step(obs(0.2)) == (0.05, 0.5)
+    assert m.state == 'B'
+
+
+def test_lost_lane_passes_only_the_search_turn():
+    m = cruising([], 0.0)
+    assert m.step(obs(0.0, 0.0, 0.0)) == (0.0, 0.0)
+    assert m.step(obs(0.1, 0.0, -0.3)) == (0.0, -0.3)
+
+
 def test_guards_off_when_debugging_a_station():
     m = mission.Mission(CFG, [FakeStation('A', 0.0, 1)], state='A', min_paths=[10.0],
                         gaps=[3.0])

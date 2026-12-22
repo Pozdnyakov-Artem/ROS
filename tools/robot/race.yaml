@@ -5,7 +5,10 @@ lane_controller:
     speed: 0.22
     turn_speed: 0.11
     max_angular: 0.6
+    # не поворачивать на ленту рядом с колесом
     guard: true
+    # полоса потеряна дольше секунды: искать её, поворачиваясь на месте, а не стоять
+    search_rate: 0.3
 mission:
   ros__parameters:
     # быстрее 0.25 м/с runtime не пустит

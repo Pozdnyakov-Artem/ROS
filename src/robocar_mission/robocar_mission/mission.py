@@ -83,7 +83,7 @@ class Station:
 class Mission:
 
     def __init__(self, cfg, stations=(), state=WAIT_GREEN, min_paths=(), gaps=(),
-                 brake_cfg=None):
+                 brake_cfg=None, give_up=()):
         self.cfg = cfg
         # уточнение точки остановки по кадру; None — только одометрия
         self.brake_cfg = brake_cfg if brake_cfg is not None and brake_cfg.use_camera else None
@@ -99,8 +99,13 @@ class Mission:
         # далеко от своего места; в отладочном старте со станции ограничения не действуют
         self.min_paths = list(min_paths) or [0.0] * len(self.stations)
         self.gaps = list(gaps) or [0.0] * len(self.stations)
-        if len(self.min_paths) != len(self.stations) or len(self.gaps) != len(self.stations):
-            raise ValueError('min_paths и gaps должны быть по одному на станцию')
+        # станция, не узнанная за give_up[i] м после конца предыдущей, пропускается (0 — ждать
+        # до конца): иначе из-за неё не начнутся и все следующие
+        self.give_up = list(give_up) or [0.0] * len(self.stations)
+        if len(self.min_paths) != len(self.stations) or len(self.gaps) != len(self.stations) \
+                or len(self.give_up) != len(self.stations):
+            raise ValueError('min_paths, gaps и give_up должны быть по одному на станцию')
+        self.missed = []
         self.guards = state == WAIT_GREEN
         self.prev_end = 0.0
         names = [s.name for s in self.stations]
@@ -189,7 +194,7 @@ class Mission:
             return 0.0, 0.0
         if self.base == RUNUP:
             if obs.lane_linear <= 0.0:
-                return 0.0, 0.0  # регулятор потерял полосу
+                return 0.0, obs.lane_angular  # полоса потеряна: стоим или ищем
             return self.cfg.runup_speed, obs.lane_angular
         return self.cruise(obs)
 
@@ -198,7 +203,17 @@ class Mission:
             return True
         return self.path >= self.min_paths[i] and self.path - self.prev_end >= self.gaps[i]
 
+    def skip_missed(self):
+        i = self.next
+        if self.guards and i < len(self.stations) and self.give_up[i] > 0 \
+                and self.path - self.prev_end >= self.give_up[i]:
+            self.missed.append(self.stations[i].name)
+            self.next += 1
+            self.prev_end = self.path
+
     def cruise(self, obs):
+        if self.active is None:
+            self.skip_missed()
         if self.active is None and self.next < len(self.stations) and self.allowed(self.next) \
                 and self.stations[self.next].should_start(obs):
             self.active = self.stations[self.next]
@@ -214,5 +229,5 @@ class Mission:
             if self.base == DONE:
                 return 0.0, 0.0
         if obs.lane_linear <= 0.0:
-            return 0.0, 0.0
+            return 0.0, obs.lane_angular
         return obs.lane_linear, obs.lane_angular

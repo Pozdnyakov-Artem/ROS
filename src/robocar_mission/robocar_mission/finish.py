@@ -255,5 +255,5 @@ class FinishStation(Station):
         if self.stop_path is not None and obs.path >= self.stop_path:
             return None
         if obs.lane_linear <= 0.0:
-            return 0.0, 0.0
+            return 0.0, obs.lane_angular
         return obs.lane_linear, obs.lane_angular

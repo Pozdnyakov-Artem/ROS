@@ -10,6 +10,7 @@ from lane_controller.detector import DetectorConfig, debug_panel, detect
 from lane_controller.guard import Guard, GuardConfig
 from lane_controller.image_codec import from_bgr, to_bgr
 from lane_controller.pid import PID, PidConfig
+from lane_controller.search import Search, SearchConfig
 from lane_controller.speed import SpeedConfig, SpeedPlanner
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import SetParametersResult
@@ -26,14 +27,17 @@ class LaneController(Node):
         super().__init__('lane_controller')
         self.defaults = dict(asdict(DetectorConfig()), **asdict(PidConfig()),
                              **asdict(SpeedConfig()), **asdict(GuardConfig()),
+                             **asdict(SearchConfig()),
                              image_timeout=0.35, wall_timeout=1.1)
         for name, value in self.defaults.items():
             self.declare_parameter(name, list(value) if isinstance(value, tuple) else value)
         self.settings = {name: self.get_parameter(name).value for name in self.defaults}
-        self.detector, pid_config, speed_config, guard_config = self.parse(self.settings)
+        self.detector, pid_config, speed_config, guard_config, search_config = \
+            self.parse(self.settings)
         self.pid = PID(pid_config)
         self.planner = SpeedPlanner(speed_config)
         self.guard = Guard(guard_config)
+        self.search = Search(search_config)
         self.camera = self.create_subscription(
             Image, 'color/image', self.on_image,
             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
@@ -71,14 +75,16 @@ class LaneController(Node):
         pid_config = PidConfig(**{key: values[key] for key in asdict(PidConfig())})
         speed_config = SpeedConfig(**{key: values[key] for key in asdict(SpeedConfig())})
         guard_config = GuardConfig(**{key: values[key] for key in asdict(GuardConfig())})
+        search_config = SearchConfig(**{key: values[key] for key in asdict(SearchConfig())})
         detector.validate()
         pid_config.validate()
         speed_config.validate()
         guard_config.validate()
+        search_config.validate()
         for key in ('image_timeout', 'wall_timeout'):
             if not math.isfinite(values[key]) or values[key] <= 0:
                 raise ValueError(f'{key} must be finite and positive')
-        return detector, pid_config, speed_config, guard_config
+        return detector, pid_config, speed_config, guard_config, search_config
 
     def candidate(self, parameters):
         return self.settings | {p.name: p.value for p in parameters if p.name in self.defaults}
@@ -95,10 +101,12 @@ class LaneController(Node):
         if candidate == self.settings:
             return
         self.settings = candidate
-        self.detector, pid_config, speed_config, guard_config = self.parse(candidate)
+        self.detector, pid_config, speed_config, guard_config, search_config = \
+            self.parse(candidate)
         self.pid = PID(pid_config)
         self.planner = SpeedPlanner(speed_config)
         self.guard = Guard(guard_config)
+        self.search = Search(search_config)
         self.stop('parameters changed; waiting for a new frame')
 
     def simulation_time(self):
@@ -214,8 +222,17 @@ class LaneController(Node):
         if result.error is None:
             held = self.planner.lost(stamp)
             if held is None:
-                self.stop('lane lost')
-                label = 'STOP: lane lost'
+                fresh = self.pose is not None and time.monotonic() - self.pose[3] < 0.5
+                turn = self.search.step(stamp, self.pose[2] if fresh else None)
+                if turn == 0.0:
+                    self.stop('lane lost')
+                    label = 'STOP: lane lost'
+                else:
+                    self.pid.reset()
+                    self.hint = None
+                    self.guard.reset()
+                    self.publish('lane lost, searching', None, 0.0, turn)
+                    label = f'SEARCH  w={turn:+.3f} rad/s'
             else:
                 # короткий пропуск: едем по последней команде
                 linear, angular, note = self.guarded(*held, stamp)
@@ -223,6 +240,7 @@ class LaneController(Node):
                 label = f'HOLD  v={linear:.2f}  w={angular:+.3f} rad/s{note}'
         else:
             self.hint = result.angle
+            self.search.found(result.angle, stamp)
             angular = self.pid.update(result.error, stamp)
             linear = self.planner.update(result.error, result.ahead, angular, stamp)
             linear, angular, note = self.guarded(linear, angular, stamp)

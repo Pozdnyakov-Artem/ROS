@@ -453,7 +453,7 @@ class Parking(Station):
 
     def lane(self, obs):
         if obs.lane_linear <= 0.0:
-            return 0.0, 0.0
+            return 0.0, obs.lane_angular
         return obs.lane_linear, obs.lane_angular
 
     def on_find(self, obs):

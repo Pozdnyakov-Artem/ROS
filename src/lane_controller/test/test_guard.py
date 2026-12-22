@@ -2,7 +2,8 @@ from dataclasses import replace
 
 import cv2
 from lane_controller.detector import DetectorConfig, detect
-from lane_controller.guard import across, floor_points, Guard, GuardConfig, rollout
+from lane_controller.guard import (across, floor_points, Guard, GuardConfig, rollout,
+                                   tape_like)
 import numpy as np
 import pytest
 
@@ -90,6 +91,22 @@ def test_boundaries_come_from_side_tapes_not_from_stripes_across():
     assert len(points) == len(left)
     assert across(np.c_[np.full(30, 0.3), np.linspace(-0.2, 0.2, 30)])
     assert not across(tape(0.25)[:, :2])
+
+
+def test_letters_on_the_road_are_not_a_boundary():
+    # буква «Н»: две ножки 5 см через 10 см и перекладина
+    x, y = np.meshgrid(np.arange(0.20, 0.45, 0.01), np.arange(-0.30, -0.10, 0.01),
+                       indexing='ij')
+    letter = (y < -0.25) | (y > -0.15) | (abs(x - 0.32) < 0.025)
+    assert not tape_like(np.c_[x[letter], y[letter]], 0.03, 0.12)
+    # прямая и закруглённая лента шириной 3 см
+    band = np.vstack([tape(side)[:, :2] for side in (0.24, 0.25, 0.26)])
+    assert tape_like(band, 0.03, 0.12) and not tape_like(band, 0.03, 0.40)
+    turn = np.linspace(0.0, 1.5, 60)
+    arc = np.vstack([np.c_[radius * np.sin(turn), radius * np.cos(turn)]
+                     for radius in (0.24, 0.25, 0.26)])
+    arc = np.unique(np.rint(arc / 0.01), axis=0) * 0.01
+    assert tape_like(arc, 0.03, 0.12)
 
 
 def test_observe_remembers_tape_that_left_the_frame():

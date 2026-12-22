@@ -510,7 +510,9 @@ def test_same_frame_is_counted_once():
 def test_lane_lost_on_approach_stops():
     run = Run(FakeGate(CFG))
     started(run)
-    assert run.step(run.line(10.6, gate.CLOSED, 0.0), linear=0.0) == (0.0, 0.0)
+    # полосы нет: вперёд не едем, поворот поиска регулятора проходит
+    linear, _ = run.step(run.line(10.6, gate.CLOSED, 0.0), linear=0.0)
+    assert linear == 0.0
 
 
 def test_boom_estimate_used_until_line_is_confirmed():
