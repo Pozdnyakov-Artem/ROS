@@ -68,6 +68,9 @@ class DetectorConfig:
     # Белая лента на синеватом асфальте: контраст по (R - B) не меньше этой доли контраста
     # по яркости. У блика на асфальте его нет. 0 — не проверять (асфальт серый)
     white_tint: float = 0.0
+    # баланс белого для masks: contrast: синий канал умножается на blue_gain. На трассе свет из
+    # окон синеватый, белая краска выходит с R/B 0.85..0.92, жёлтая — всего 0.98..1.4
+    blue_gain: float = 1.0
 
     def validate(self):
         if not (0 <= self.roi_top < self.roi_bottom <= 1
@@ -94,7 +97,7 @@ class DetectorConfig:
         if not (0 < self.white_contrast <= 255 and 0 < self.yellow_contrast <= 255
                 and 0 <= self.white_relative < 1 and 0 <= self.yellow_relative < 1
                 and 0 <= self.white_max_yellow <= self.yellow_min_yellow <= 10
-                and 0 <= self.white_tint <= 1):
+                and 0 <= self.white_tint <= 1 and 0.3 <= self.blue_gain <= 2):
             raise ValueError('invalid tape contrast thresholds')
         for low, high in ((self.yellow_lower, self.yellow_upper),
                           (self.white_lower, self.white_upper)):
@@ -180,6 +183,8 @@ def contrast_masks(image, cfg, top, bottom):
     smooth = cv2.GaussianBlur(image, (3, 3), 0.8)
     # за краем кадра повторяется крайний пиксель: светлое поле у края остаётся широким
     view = cv2.remap(smooth, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    if cfg.blue_gain != 1.0:
+        view[..., 0] = cv2.convertScaleAbs(view[..., 0], alpha=cfg.blue_gain)
     blue, green, red = cv2.split(view)
     value = cv2.max(cv2.max(blue, green), red)
     # «жёлтое» не меняется, когда блик добавляет ко всем каналам поровну
