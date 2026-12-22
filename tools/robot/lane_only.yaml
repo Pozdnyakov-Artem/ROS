@@ -1,0 +1,11 @@
+# Поверх robocar.yaml: первая езда по полосе на роботе, без светофора и станций.
+# Скорости равны пределам robocar_runtime, чтобы он не обрезал скорость и поворот по-разному.
+lane_controller:
+  ros__parameters:
+    speed: 0.10
+    turn_speed: 0.08
+    max_angular: 0.3
+mission:
+  ros__parameters:
+    start_state: CRUISE
+    stations: ['']
