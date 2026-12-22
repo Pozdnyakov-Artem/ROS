@@ -11,8 +11,9 @@ import time
 
 from ardupilot_msgs.srv import ArmMotors, ModeSwitch
 from bench_test import Bench
-from geometry_msgs.msg import TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped
 import rclpy
+from rclpy.qos import qos_profile_sensor_data
 from std_srvs.srv import SetBool, Trigger
 
 
@@ -22,12 +23,21 @@ class Floor(Bench):
         super().__init__()
         self.pose = None
         self.spin = 0.0
+        self.ap = None
+        self.track = []
+        self.create_subscription(PoseStamped, '/ap/pose/filtered', self.on_ap, qos_profile_sensor_data)
+
+    def on_ap(self, msg):
+        p, q = msg.pose.position, msg.pose.orientation
+        self.ap = (p.x, p.y, math.degrees(math.atan2(2 * (q.w * q.z + q.x * q.y),
+                                                     1 - 2 * (q.y * q.y + q.z * q.z))))
 
     def on_odom(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         self.pose = (p.x, p.y, yaw)
         self.spin = msg.twist.twist.angular.z
+        self.track.append((time.time(), self.pose, msg.twist.twist.linear.x, self.ap))
 
     def run(self, kind, goal):
         self.call(self.mode, ModeSwitch.Request(mode=15))
@@ -68,6 +78,12 @@ class Floor(Bench):
                 break
         took = time.time() - start
         self.spin_for(1.5)
+        shown = 0.0
+        for stamp, o, speed, ap in self.track:
+            if stamp >= start - 0.3 and stamp - shown >= 0.8 and ap:
+                shown = stamp
+                print(f'{stamp - start:5.1f} с  odom x{o[0]:+.3f} y{o[1]:+.3f} курс{math.degrees(o[2]):+6.1f} '
+                      f'v{speed:+.3f} | Pixhawk восток{ap[0]:+.3f} север{ap[1]:+.3f} курс{ap[2]:+6.1f}')
         x, y, h = self.pose
         turned += math.atan2(math.sin(h - last), math.cos(h - last))
         along = (x - x0) * math.cos(h0) + (y - y0) * math.sin(h0)
