@@ -7,6 +7,10 @@ camera:
   ros__parameters:
     lens_f: 230.5
     lens_k: 0.475
+    # закрепить цвета и яркость, чтобы не плавали от света из окон: значения печатает
+    # tools/robot/cam_controls.py. 0 — автоматика камеры, с ней подобраны все пороги ниже
+    white_balance: 0
+    exposure: 0
 lane_controller:
   ros__parameters:
     camera_pitch: 0.12

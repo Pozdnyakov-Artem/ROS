@@ -9,6 +9,7 @@ import cv2
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from robocar_platform import camera_controls
 from robocar_platform.lens import rectify, rectify_maps
 from sensor_msgs.msg import Image
 
@@ -29,6 +30,9 @@ class Camera(Node):
         hfov = float(self.declare_parameter('hfov', 2.0071286).value)
         self.maps = rectify_maps(self.width, self.height, hfov, lens_f, lens_k) \
             if lens_f > 0 else None
+        # закреплённые баланс белого (К) и выдержка (в 0.1 мс); 0 — как настроена камера
+        self.white_balance = int(self.declare_parameter('white_balance', 0).value)
+        self.exposure = int(self.declare_parameter('exposure', 0).value)
         self.publisher = self.create_publisher(Image, '/camera/image_raw', qos_profile_sensor_data)
         self.running = True
         self.sent = 0
@@ -50,6 +54,11 @@ class Camera(Node):
         # с запасом: при равной частоте прореживание из-за дрожания выбрасывало каждый второй кадр
         cap.set(cv2.CAP_PROP_FPS, 2 * self.fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # после первого кадра: часть камер при запуске потока сбрасывает настройки
+        cap.grab()
+        note = camera_controls.apply(cap, self.white_balance, self.exposure)
+        if note:
+            self.get_logger().info(note)
         self.get_logger().info(
             f'{self.device}: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x'
             f'{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}, '

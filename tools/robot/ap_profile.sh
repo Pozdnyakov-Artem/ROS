@@ -4,6 +4,7 @@
 #   tools/robot/ap_profile.sh show     — прочитать всё (ничего не меняет)
 #   tools/robot/ap_profile.sh ekf      — EKF без GPS + origin площадки, потом ВЫКЛЮЧИТЬ/ВКЛЮЧИТЬ питание
 #   tools/robot/ap_profile.sh drive    — профиль привода для стенда
+#   tools/robot/ap_profile.sh steer FF P I — регулятор угловой скорости, печатает и прежние значения
 #   tools/robot/ap_profile.sh wenc     — масштаб энкодеров как у эталонного робота (3438, 0.0425)
 # Запись только в Disarmed. Agent должен быть запущен. Не больше 8 параметров за вызов.
 source /opt/ros/lyrical/setup.bash
@@ -75,9 +76,10 @@ DRIVE2="SERVO1_FUNCTION SERVO1_MIN SERVO1_TRIM SERVO1_MAX SERVO1_REVERSED SERVO3
 DRIVE3="SERVO3_MAX SERVO3_REVERSED SERVO2_FUNCTION SERVO4_FUNCTION SERVO7_FUNCTION RELAY1_FUNCTION RELAY1_PIN RELAY2_FUNCTION"
 DRIVE4="RELAY2_PIN ARMING_REQUIRE ARMING_SKIPCHK BRD_SAFETY_DEFLT BATT_MONITOR"
 WENC="WENC_TYPE WENC2_TYPE WENC_CPR WENC2_CPR WENC_RADIUS WENC2_RADIUS WENC_POS_Y WENC2_POS_Y"
+STEER="ATC_STR_RAT_FF ATC_STR_RAT_P ATC_STR_RAT_I ATC_STR_RAT_MAX ATC_SPEED_P ATC_SPEED_I"
 
 show() {
-    for group in "$EKF" "$ORIGIN" "$DRIVE1" "$DRIVE2" "$DRIVE3" "$DRIVE4" "$WENC"; do
+    for group in "$EKF" "$ORIGIN" "$DRIVE1" "$DRIVE2" "$DRIVE3" "$DRIVE4" "$STEER" "$WENC"; do
         get $group
     done
 }
@@ -118,6 +120,15 @@ case "${1:-show}" in
         get $DRIVE3
         echo 'MOT_PWM_FREQ применяется только после перезагрузки Pixhawk.'
         ;;
+    steer)
+        for v in "$2" "$3" "$4"; do
+            [[ "$v" =~ ^[0-9]*\.?[0-9]+$ ]] || { echo "использование: $0 steer FF P I (числа)"; exit 1; }
+        done
+        need_disarmed
+        echo 'было:'; get $STEER
+        set_params ATC_STR_RAT_FF=double:$2 ATC_STR_RAT_P=double:$3 ATC_STR_RAT_I=double:$4
+        echo 'стало:'; get $STEER
+        ;;
     wenc)
         need_disarmed
         set_params WENC_CPR=int:3438 WENC2_CPR=int:3438 WENC_RADIUS=double:0.0425 WENC2_RADIUS=double:0.0425
@@ -125,7 +136,7 @@ case "${1:-show}" in
         echo 'Энкодеры применяются после перезагрузки Pixhawk; потом проверить tools/robot/push_test.py.'
         ;;
     *)
-        echo "использование: $0 show|ekf|drive|wenc"
+        echo "использование: $0 show|ekf|drive|steer|wenc"
         exit 1
         ;;
 esac
