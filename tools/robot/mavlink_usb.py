@@ -1,6 +1,9 @@
-"""Сервисный MAVLink с Pixhawk по USB (кабель Micro-USB в USB Orange Pi), без pymavlink.
+"""Сервисный MAVLink с Pixhawk без pymavlink: по USB или по TELEM1.
 
-TELEM1 занят DDS, поэтому для диагностики привода — USB (/dev/ttyACM0).
+По умолчанию USB (/dev/ttyACM*). Без кабеля: временно SERIAL1_PROTOCOL=2 через DDS, выключить и
+включить питание, Agent не запускать, порт указать в MAVPORT:
+    MAVPORT=/dev/ttyS3 python3 mavlink_usb.py status
+После работы вернуть DDS: set SERIAL1_PROTOCOL=45 и снова выключить/включить питание.
     python3 mavlink_usb.py status                 # режим, Arm, STATUSTEXT за 3 с
     python3 mavlink_usb.py get NAME [NAME ...]    # прочитать параметры
     python3 mavlink_usb.py set NAME=VALUE ...     # записать (только Disarmed)
@@ -8,6 +11,10 @@ TELEM1 занят DDS, поэтому для диагностики привод
     python3 mavlink_usb.py motortest pct 30       # MAV_CMD_DO_MOTOR_TEST в процентах (с реле, MOT_THR_MAX)
     python3 mavlink_usb.py motortest pct -30      # то же назад (проверка реле направления)
     python3 mavlink_usb.py motortest pwm 1350     # прямой PWM на выход, мимо реле (если pct отклонён)
+    python3 mavlink_usb.py disarm                 # снять вооружение
+    python3 mavlink_usb.py reboot                 # перезагрузить Pixhawk (только Disarmed)
+    python3 mavlink_usb.py logs                   # список журналов на microSD Pixhawk
+    python3 mavlink_usb.py log N ФАЙЛ.BIN [МБ]    # скачать журнал N (Disarmed); МБ — только конец
 Колёса вывешены, Safety горит постоянно (для motortest).
 """
 import glob
@@ -18,14 +25,17 @@ import sys
 import termios
 import time
 
-EXTRA = {0: 50, 22: 220, 36: 222, 77: 143, 253: 83}
-LEN = {0: 9, 22: 25, 36: 37, 77: 10, 253: 54}
+EXTRA = {0: 50, 22: 220, 36: 222, 77: 143, 118: 56, 120: 134, 253: 83}
+LEN = {0: 9, 22: 25, 36: 37, 77: 10, 118: 14, 120: 97, 253: 54}
 buf = bytearray()
 seq = 0
 
 
 def open_port():
-    ports = sorted(glob.glob('/dev/serial/by-id/*ArduPilot*') + glob.glob('/dev/ttyACM*'))
+    if os.environ.get('MAVPORT'):
+        ports = [os.environ['MAVPORT']]
+    else:
+        ports = sorted(glob.glob('/dev/serial/by-id/*ArduPilot*') + glob.glob('/dev/ttyACM*'))
     if not ports:
         sys.exit('нет /dev/ttyACM*: кабель Micro-USB Pixhawk -> USB Orange Pi (с передачей данных)')
     fd = os.open(ports[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -122,6 +132,62 @@ def param(fd, name):
     return None
 
 
+def log_list(fd):
+    entries = {}
+    for _ in range(4):
+        send(fd, 117, struct.pack('<HHBB', 0, 0xFFFF, 1, 1), 128)
+        for m, p in read_msgs(fd, 1.5):
+            if m == 118:
+                utc, size, num, count, last = struct.unpack('<IIHHH', p[:14])
+                entries[num] = (size, utc, count)
+        if entries and len(entries) >= max(e[2] for e in entries.values()):
+            break
+    return entries
+
+
+def log_get(fd, num, path, tail=0):
+    size = log_list(fd).get(num, (0, 0, 0))[0]
+    if not size:
+        sys.exit(f'журнала {num} нет или он пустой')
+    data = bytearray(size)
+    todo = set(range(0, size, 90))
+    head = 90 * 700
+    if tail and size > head + tail:
+        # начало (описания форматов) и последние tail байт
+        cut = (size - tail) // 90 * 90
+        todo = set(range(0, head, 90)) | set(range(cut, size, 90))
+    else:
+        cut = head = 0
+    start = shown = time.time()
+    while todo:
+        # просим от первой дыры до конца непрерывного пропуска
+        first = last = min(todo)
+        while last + 90 in todo:
+            last += 90
+        send(fd, 119, struct.pack('<IIHBB', first, min(last + 90, size) - first, num, 1, 1), 116)
+        before = len(todo)
+        quiet = time.time()
+        while todo and time.time() - quiet < 1.0:
+            for m, p in read_msgs(fd, 0.2):
+                if m == 253:
+                    show([(m, p)])
+                if m == 120:
+                    ofs, lid, cnt = struct.unpack('<IHB', p[:7])
+                    if lid == num and ofs in todo and cnt:
+                        data[ofs:ofs + cnt] = p[7:7 + cnt]
+                        todo.discard(ofs)
+                        quiet = time.time()
+            if time.time() - shown > 5:
+                shown = time.time()
+                print(f'осталось {len(todo) * 90 // 1024} КБ, {shown - start:.0f} с', flush=True)
+        if len(todo) == before:
+            sys.exit('Pixhawk не отдаёт журнал (вооружён?)')
+    send(fd, 122, struct.pack('<BB', 1, 1), 203)
+    with open(path, 'wb') as f:
+        f.write(data[:head] + data[cut:size] if cut else data[:size])
+    print(f'{path}: {size} байт за {time.time() - start:.0f} с')
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -136,6 +202,22 @@ def main():
     what = sys.argv[1]
     if what == 'status':
         show(read_msgs(fd, 3.0))
+    elif what == 'disarm':
+        command(fd, 400, 0.0)
+        show(read_msgs(fd, 1.5))
+    elif what == 'reboot':
+        # param6 — «магическое число» принудительной перезагрузки: обычную Rover может отклонить
+        if hb and hb[-1][6] & 128:
+            sys.exit('вооружён — перезагрузку не делаю')
+        command(fd, 246, 1.0, 0.0, 0.0, 0.0, 0.0, 20190226.0)
+        show(read_msgs(fd, 1.0))
+    elif what == 'logs':
+        for num, (size, utc, _) in sorted(log_list(fd).items()):
+            when = time.strftime('%d.%m %H:%M', time.localtime(utc)) if utc else 'без времени'
+            print(f'{num:4d} {size:10d} байт  {when}')
+    elif what == 'log':
+        log_get(fd, int(sys.argv[2]), sys.argv[3],
+                int(float(sys.argv[4]) * 1e6) if len(sys.argv) > 4 else 0)
     elif what == 'get':
         for name in sys.argv[2:]:
             r = param(fd, name)
