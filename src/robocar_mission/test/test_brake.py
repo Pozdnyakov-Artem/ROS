@@ -8,15 +8,30 @@ from robocar_mission import brake, mission
 CFG = brake.BrakeConfig()
 # цвета симулятора (HSV): зона разгона, фон зоны торможения, её жёлтые полосы, асфальт
 TEAL, BROWN, YELLOW, ASPHALT = (86, 192, 141), (19, 92, 129), (25, 212, 248), (105, 36, 100)
+# настоящая трасса по кадрам робота: те же четыре цвета (фон зоны бледный) и жёлтые полосы
+# зоны — первая в 4 см от края, шаг 6.3 см, ширина 1.3 см, пять штук
+REAL = ((87, 56, 122), (17, 50, 122), (18, 105, 225), (106, 50, 98))
+REAL_STRIPES = (0.0395, 0.063, 0.013, 5)
+# зона по теплу относительно пола, геометрия выпрямленного кадра настоящей камеры
+WARM = brake.BrakeConfig(warm_contrast=0.2, stripe_step=0.063, camera_pitch=0.12,
+                         camera_height=0.093)
 
 
 def bgr(hsv):
     return cv2.cvtColor(np.uint8([[hsv]]), cv2.COLOR_HSV2BGR)[0, 0]
 
 
+def striped(d, stripes):
+    if stripes is True:
+        return d % 0.07 > 0.05
+    first, period, width, count = stripes
+    return d >= first and (d - first) % period < width and (d - first) // period < count
+
+
 def floor_image(near, depth=0.36, stripes=True, glare=None, spot=None, cfg=CFG,
-                shape=(480, 640)):
+                shape=(480, 640), colors=(TEAL, BROWN, YELLOW, ASPHALT), paint=None):
     """Кадр пола: зона торможения начинается в near м от камеры (может быть < 0)."""
+    before, zone, stripe, after = colors
     height, width = shape
     f = width / 2 / math.tan(cfg.camera_hfov / 2)
     c, s = math.cos(cfg.camera_pitch), math.sin(cfg.camera_pitch)
@@ -27,20 +42,33 @@ def floor_image(near, depth=0.36, stripes=True, glare=None, spot=None, cfg=CFG,
             continue  # выше горизонта
         d = cfg.camera_height * (c - t * s) / (t * c + s)
         if d < near:
-            color = TEAL
+            color = before
         elif d >= near + depth:
-            color = ASPHALT
-        elif stripes and (d - near) % 0.07 > 0.05:
-            color = YELLOW
+            color = after
+        elif stripes and striped(d - near, stripes):
+            color = stripe
         else:
-            color = BROWN
+            color = zone
         if glare is not None and glare[0] <= d < glare[1]:
             # блик высветляет пол: тон остаётся, насыщенность падает
             color = (color[0], 30, 235) if len(glare) < 3 else glare[2]
         if spot is not None and spot[0] <= d < spot[1]:
-            color = BROWN
+            color = zone
+        if paint is not None:
+            color = paint(d) or color
         image[row] = bgr(color)
     return image
+
+
+def real_floor(near, cfg=WARM, **kwargs):
+    return floor_image(near, stripes=REAL_STRIPES, colors=REAL, cfg=cfg, **kwargs)
+
+
+def light(image, gain=1.0, blue=1.0):
+    """Другой свет: яркость x gain, синий канал x blue."""
+    out = image.astype(np.float32) * gain
+    out[..., 0] *= blue
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 @pytest.mark.parametrize('near', [0.6, 0.45, 0.3, 0.15])
@@ -107,6 +135,66 @@ def test_warm_spot_before_zone_is_skipped():
     assert far == pytest.approx(0.81, abs=0.04)
 
 
+@pytest.mark.parametrize('near', [0.4, 0.3, 0.15])
+def test_pale_real_zone_found_by_warmth(near):
+    found = brake.zone_edges(real_floor(near), WARM)
+    assert found[0] == pytest.approx(near, abs=0.02)
+    assert found[1] == pytest.approx(near + 0.36, abs=0.04)
+    # ближний край под камерой: остаётся дальний
+    assert brake.zone_edges(real_floor(-0.1), WARM) == (None, pytest.approx(0.26, abs=0.02))
+
+
+@pytest.mark.parametrize('gain, blue', [(1.0, 0.85), (1.0, 1.15), (0.6, 0.9), (1.3, 1.1)])
+def test_warmth_does_not_depend_on_light(gain, blue):
+    for near in (0.4, 0.2, -0.1):
+        seen = brake.zone_edges(light(real_floor(near), gain, blue), WARM)
+        assert seen == brake.zone_edges(real_floor(near), WARM)
+        assert seen != (None, None)
+
+
+def test_hsv_thresholds_lose_pale_zone_when_white_balance_shifts():
+    # пороги HSV под бледный фон: при «своём» свете зона находится, при синеватом — нет,
+    # а при желтоватом зоной становится серый блик на асфальте
+    hsv = brake.BrakeConfig(zone_lower=(8, 35, 30), camera_pitch=0.12, camera_height=0.093)
+    assert brake.zone_edges(real_floor(0.3), hsv)[0] == pytest.approx(0.3, abs=0.02)
+    assert brake.zone_edges(light(real_floor(0.3), blue=1.15), hsv) == (None, None)
+    glare = real_floor(3.0, glare=(0.2, 0.5, (100, 8, 110)))
+    assert brake.zone_edges(light(glare, blue=0.85), hsv) != (None, None)
+    for blue in (0.85, 1.0, 1.15):
+        assert brake.zone_edges(light(glare, blue=blue), WARM) == (None, None)
+
+
+def test_warm_floor_without_zone_is_not_the_zone():
+    # зона разгона и асфальт без зоны торможения
+    assert brake.zone_edges(real_floor(3.0), WARM) == (None, None)
+    assert brake.zone_edges(real_floor(-0.5), WARM) == (None, None)
+    # пол плавно теплеет с дальностью (блик у горизонта) или холодеет от камеры вдаль
+    # (блик у самого робота на синем асфальте)
+    far_glare = real_floor(3.0, paint=lambda d: (87, int(60 - 50 * min(d, 0.8) / 0.8), 125))
+    assert brake.zone_edges(far_glare, WARM) == (None, None)
+    near_glare = real_floor(-0.5, paint=lambda d: (106, int(20 + 180 * min(d, 0.3) / 0.3), 100))
+    assert brake.zone_edges(near_glare, WARM) == (None, None)
+    # жёлтая лента поперёк дороги и коричневая полоса без жёлтых полос (неровность)
+    assert brake.zone_edges(real_floor(3.0, spot=(0.30, 0.34)), WARM) == (None, None)
+    plank = floor_image(0.3, stripes=False, colors=REAL, cfg=WARM)
+    assert brake.zone_edges(plank, WARM) == (None, None)
+    # без проверки полос (stripe_step = 0) она сошла бы за зону
+    no_stripes = brake.BrakeConfig(warm_contrast=0.2, camera_pitch=0.12, camera_height=0.093)
+    assert brake.zone_edges(plank, no_stripes)[0] == pytest.approx(0.3, abs=0.02)
+
+
+def test_default_config_uses_hsv_thresholds():
+    # warm_contrast = 0: кадр симулятора разбирается по порогам HSV, как раньше
+    assert CFG.warm_contrast == 0 and CFG.stripe_step == 0
+    image = floor_image(0.3)
+    core, maybe, _ = brake.zone_rows(image, CFG)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    grid = brake.ground_grid(image.shape, CFG)
+    warm = cv2.inRange(hsv[grid[1], grid[2]], np.array(CFG.zone_lower, np.uint8),
+                       np.array(CFG.zone_upper, np.uint8)) > 0
+    assert np.array_equal(core, warm.mean(axis=1) >= CFG.row_fraction)
+
+
 def test_rest_uses_nearest_visible_edge():
     # ось колёс позади камеры на camera_x, середина зоны в 0.18 м за ближним краем
     assert brake.rest_to_center(0.30, 0.66, CFG) == pytest.approx(0.30 + 0.06 + 0.18)
@@ -122,13 +210,17 @@ def test_bad_config_rejected():
         brake.BrakeConfig(zone_lower=(8, 60)).validate()
     with pytest.raises(ValueError):
         brake.BrakeConfig(min_distance=0.95, max_distance=1.0).validate()
+    with pytest.raises(ValueError):
+        brake.BrakeConfig(warm_contrast=-0.1).validate()
+    with pytest.raises(ValueError):
+        brake.BrakeConfig(stripe_step=-0.063).validate()
 
 
 MISSION = mission.MissionConfig(runup_speed=0.28, brake_distance=2.72, stop_margin=0.09)
 ZONE_NEAR = 2.54  # путь оси от старта до ближнего края зоны
 
 
-def run_to_stop(odom_scale, start_shift=0.0, brake_cfg=CFG, image=True):
+def run_to_stop(odom_scale, start_shift=0.0, brake_cfg=CFG, image=True, floor=floor_image):
     """Проехать разгон с ошибкой одометрии; настоящий путь оси в момент команды стоп."""
     m = mission.Mission(MISSION, brake_cfg=brake_cfg)
     m.on_odom(0.0, 0.0, 0.0, 0.0)
@@ -139,7 +231,7 @@ def run_to_stop(odom_scale, start_shift=0.0, brake_cfg=CFG, image=True):
         true += 0.28 / 15
         now += 1 / 15
         m.on_odom(now, (true - start_shift) * odom_scale, 0.0, 0.28 * odom_scale)
-        frame = floor_image(ZONE_NEAR - true - CFG.camera_x) if image else None
+        frame = floor(ZONE_NEAR - true - CFG.camera_x) if image else None
         m.step(mission.Observation(now=now, speed=0.28 * odom_scale, lane_linear=0.2,
                                    image=frame, image_stamp=now))
     return true, m
@@ -152,6 +244,14 @@ def test_camera_fixes_odometry_scale_and_start_shift(scale, shift):
     assert m.state == mission.BRAKE_STOP
     assert m.brake_frames > 5
     # команда стоп за тормозной путь до середины зоны (2.72 м настоящего пути)
+    assert true == pytest.approx(2.72 - 0.09 * min(1.0, scale ** 2), abs=0.03)
+
+
+@pytest.mark.parametrize('scale, blue', [(0.9, 0.85), (1.0, 1.0), (1.1, 1.15)])
+def test_camera_fixes_odometry_on_real_zone_in_any_light(scale, blue):
+    true, m = run_to_stop(scale, brake_cfg=WARM, floor=lambda near: light(real_floor(near),
+                                                                          blue=blue))
+    assert m.brake_frames > 5
     assert true == pytest.approx(2.72 - 0.09 * min(1.0, scale ** 2), abs=0.03)
 
 

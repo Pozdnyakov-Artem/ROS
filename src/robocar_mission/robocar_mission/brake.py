@@ -25,6 +25,15 @@ class BrakeConfig:
     # Такие ряды продолжают зону, но сами зоной не считаются
     glare_value: int = 150
     glare_gray: int = 15
+    # на настоящей трассе фон зоны бледный, а баланс белого камеры плавает: по тону и
+    # насыщенности зону не отделить от блика на асфальте. warm_contrast > 0 — ряд относится
+    # к зоне, если он «теплее» пола вокруг неё: ln(R / B) ряда больше, чем у пола в пределах
+    # глубины зоны до и после него, не меньше чем на warm_contrast (от яркости и баланса
+    # белого не зависит; пороги HSV и блик не используются). 0 — по порогам HSV
+    warm_contrast: float = 0.0
+    # шаг жёлтых полос поперёк зоны, м (на трассе 0.063): при warm_contrast > 0 в зоне должно
+    # быть видно столько полос, сколько шагов помещается в её видимой части. 0 — не проверять
+    stripe_step: float = 0.0
     # полоса пола перед роботом, в которой ищется зона: полуширина и дальности от камеры
     half_width: float = 0.10
     min_distance: float = 0.07
@@ -69,6 +78,9 @@ class BrakeConfig:
             raise ValueError('min_fill вне (0, 1]')
         if self.median_frames < 1 or self.max_lag < 0 or self.min_core < 0:
             raise ValueError('median_frames >= 1, max_lag и min_core >= 0')
+        if not (math.isfinite(self.warm_contrast) and self.warm_contrast >= 0
+                and math.isfinite(self.stripe_step) and self.stripe_step >= 0):
+            raise ValueError('warm_contrast и stripe_step >= 0')
 
 
 def ground_grid(shape, cfg, lateral_points=21):
@@ -87,9 +99,57 @@ def ground_grid(shape, cfg, lateral_points=21):
     return dist, np.clip(rows, 0, height - 1), np.clip(cols, 0, width - 1), seen
 
 
+def warm_rows(image, cfg, grid):
+    """Ряды пола теплее пола вокруг: ln(R / B) выше, чем до и после, на warm_contrast."""
+    dist, rows, cols, seen = grid
+    pixels = image[rows, cols].astype(np.float32)
+    warmth = np.log((pixels[..., 2] + 1.0) / (pixels[..., 0] + 1.0))
+    # ряд тёплый, если тёплых точек в нём не меньше row_fraction
+    warmth = np.quantile(warmth, 1.0 - cfg.row_fraction, axis=1)
+    full = seen.all(axis=1)
+    cold = float(warmth[full].min()) if full.any() else 0.0
+    # пол без зоны: профиль без «горбов» уже окна (окно шире зоны). Перед сеткой пол
+    # считается холодным (зона может начинаться под камерой), за сеткой — как в её конце:
+    # плавное потепление пола с дальностью (блик) горбом не считается
+    half = int(round((cfg.zone_depth + cfg.depth_tolerance) / cfg.step)) // 2 + 3
+    window = 2 * half + 1
+    padded = np.r_[np.full(2 * half, -np.inf), np.where(full, warmth, -np.inf),
+                   np.full(2 * half, warmth[-1] if full[-1] else -np.inf)]
+    lowest = np.lib.stride_tricks.sliding_window_view(padded, window).min(axis=1)
+    floor = np.lib.stride_tricks.sliding_window_view(lowest, window).max(axis=1)
+    core = full & (warmth - np.maximum(floor, cold) >= cfg.warm_contrast)
+    edges = np.flatnonzero(np.diff(np.r_[False, core, False].astype(np.int8)))
+    for i, j in zip(edges[::2], edges[1::2]):
+        if not zone_like(warmth[i:j], cfg):
+            core[i:j] = False
+    return core, core, dist
+
+
+def zone_like(warmth, cfg):
+    """Тёплая полоса похожа на зону: фон ровный по глубине, на нём жёлтые полосы."""
+    # фон — нижняя четверть значений (жёлтые полосы теплее него): в ближней и дальней
+    # половинах он отличается меньше чем на половину warm_contrast. Пол, который плавно
+    # холодеет от камеры вдаль (блик у самого робота), ровным не будет
+    half = max(1, len(warmth) // 2)
+    if abs(np.quantile(warmth[:half], 0.25) - np.quantile(warmth[-half:], 0.25)) \
+            > cfg.warm_contrast / 2:
+        return False
+    if cfg.stripe_step <= 0:
+        return True
+    # жёлтые полосы теплее фона на половину warm_contrast; на глубине полосы их должно
+    # поместиться столько, сколько шагов (одна может попасть на край). Пятно блика на
+    # холодном полу тёплое, но без полос
+    stripes = warmth >= np.quantile(warmth, 0.25) + cfg.warm_contrast / 2
+    count = np.count_nonzero(np.diff(np.r_[False, stripes].astype(np.int8)) > 0)
+    return count >= max(1, int(len(warmth) * cfg.step / cfg.stripe_step) - 1)
+
+
 def zone_rows(image, cfg, grid=None):
     """Для каждой дальности сетки: ряд пола в зоне, ряд в зоне или под бликом; дальности."""
-    dist, rows, cols, seen = grid if grid is not None else ground_grid(image.shape, cfg)
+    grid = grid if grid is not None else ground_grid(image.shape, cfg)
+    if cfg.warm_contrast > 0:
+        return warm_rows(image, cfg, grid)
+    dist, rows, cols, seen = grid
     hsv = cv2.cvtColor(np.ascontiguousarray(image[rows, cols]), cv2.COLOR_BGR2HSV)
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     hue = (h >= cfg.zone_lower[0]) & (h <= cfg.zone_upper[0])
