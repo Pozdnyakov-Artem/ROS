@@ -14,7 +14,9 @@ rsync -a --exclude __pycache__ tools/robot/ "$HOST:team_ws/src/team/tools/robot/
 ssh "$HOST" "source /opt/ros/lyrical/setup.bash; source ~/ardu_ws/install/setup.bash; cd ~/team_ws && \
     colcon build --packages-select $PKGS 2>&1 | tail -3" || exit 1
 # собранный код и исходники должны совпасть
-for f in lane_controller/lane_controller/guard.py robocar_mission/robocar_mission/mission.py robocar_platform/robocar_platform/lens.py; do
+for f in lane_controller/lane_controller/guard.py robocar_mission/robocar_mission/mission.py \
+        robocar_mission/robocar_mission/construction.py robocar_mission/robocar_mission/parking.py \
+        robocar_platform/robocar_platform/lens.py; do
     n=$(basename "$f")
     a=$(md5 -q "src/$f" 2>/dev/null || md5sum "src/$f" | cut -d' ' -f1)
     ssh "$HOST" "md5sum \$(find -L ~/team_ws/install/${f%%/*} -name $n | head -1)" | grep -q "$a" \
