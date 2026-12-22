@@ -38,6 +38,8 @@ class LightConfig:
     # старт только по зелёному в той же точке, где до него горел красный или жёлтый;
     # false — по любому зелёному пятну (отладка)
     require_cycle: bool = True
+    # самая яркая точка лампы; отсекает корпус светофора, если он сам красный. 0 — не проверять
+    min_peak: float = 0.0
     # красный/жёлтый засчитан, если виден arm_frames кадров
     arm_frames: int = 3
     # «та же точка»: центр зелёного не дальше same_place диаметров лампы от красного
@@ -58,8 +60,8 @@ class LightConfig:
             if not hue or len(hue) % 2 or not all(0 <= h <= 179 for h in hue):
                 raise ValueError('диапазоны тона задаются парами в 0..179')
         if not all(0 <= v <= 255 for v in (self.min_value, self.min_saturation,
-                                           self.core_value)):
-            raise ValueError('min_value, min_saturation и core_value в 0..255')
+                                           self.core_value, self.min_peak)):
+            raise ValueError('min_value, min_saturation, core_value и min_peak в 0..255')
         if not 0 < self.min_color_fraction <= 1 or not 0 < self.min_fill <= 1:
             raise ValueError('min_color_fraction и min_fill в (0, 1]')
         if not 0 < self.min_area < self.max_area or self.max_aspect < 1:
@@ -121,6 +123,8 @@ def find_lamps(image, cfg, height=None):
         if area < cfg.min_fill * bw * bh or max(bw, bh) > cfg.max_aspect * min(bw, bh):
             continue
         blob = labels[by:by + bh, bx:bx + bw] == i
+        if v[by:by + bh, bx:bx + bw][blob].max() < cfg.min_peak:
+            continue
         votes = {name: int(np.count_nonzero(m[by:by + bh, bx:bx + bw] & blob))
                  for name, m in masks.items()}
         color = max(votes, key=votes.get)

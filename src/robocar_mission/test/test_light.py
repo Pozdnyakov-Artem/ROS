@@ -1,3 +1,6 @@
+from dataclasses import replace
+
+
 import cv2
 import numpy as np
 import pytest
@@ -175,3 +178,14 @@ def test_bad_config_rejected():
                 {'min_area': 50.0, 'max_area': 10.0}, {'memory': 0.0}):
         with pytest.raises(ValueError):
             light.LightConfig(**bad).validate()
+
+
+def test_red_housing_is_not_a_lamp():
+    # корпус светофора на трассе тёмно-красный: пятна корпуса у зелёной лампы не мешают старту
+    image = np.full((240, 640, 3), 90, np.uint8)
+    cfg = replace(light.LightConfig(), min_value=60, min_saturation=110, roi=(0.0, 0.0, 1.0, 1.0))
+    cv2.circle(image, (78, 184), 4, (20, 20, 90), -1)
+    cv2.circle(image, (78, 200), 3, (40, 250, 60), -1)
+    assert sorted(lamp.color for lamp in light.find_lamps(image, cfg)) == ['green', 'red']
+    peak = replace(cfg, min_peak=190.0)
+    assert [lamp.color for lamp in light.find_lamps(image, peak)] == ['green']
