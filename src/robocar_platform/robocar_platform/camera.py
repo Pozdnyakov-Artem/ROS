@@ -40,7 +40,8 @@ class Camera(Node):
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*self.fourcc))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        cap.set(cv2.CAP_PROP_FPS, self.fps)
+        # с запасом: при равной частоте прореживание из-за дрожания выбрасывало каждый второй кадр
+        cap.set(cv2.CAP_PROP_FPS, 2 * self.fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.get_logger().info(
             f'{self.device}: {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x'
@@ -51,7 +52,7 @@ class Camera(Node):
     def loop(self):
         cap = None
         period = 1.0 / self.fps if self.fps > 0 else 0.0
-        last = 0.0
+        due = 0.0
         while self.running and rclpy.ok():
             if cap is None:
                 cap = self.open_camera()
@@ -67,12 +68,12 @@ class Camera(Node):
                 time.sleep(0.5)
                 continue
             now = time.monotonic()
-            if now - last < period * 0.9:
+            if now < due:
                 continue
             ok, frame = cap.retrieve()
             if not ok or frame is None:
                 continue
-            last = now
+            due = max(due + period, now + 0.5 * period)
             if frame.shape[1] != self.width or frame.shape[0] != self.height:
                 frame = cv2.resize(frame, (self.width, self.height))
             msg = Image()
