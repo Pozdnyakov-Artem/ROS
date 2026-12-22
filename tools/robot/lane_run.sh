@@ -1,7 +1,8 @@
 #!/bin/bash
 # Езда по полосе без светофора и станций, с записью bag и ограничением по времени.
 #   lane_run.sh look        — только посмотреть: стек работает, робот не вооружён, кадры в /tmp
-#   lane_run.sh 20          — ехать 20 с (0.1 м/с), затем Hold и Disarm
+#   lane_run.sh 20          — ехать 20 с, затем Hold и Disarm
+#   MODE=lane_construction lane_run.sh 90 — то же с объездом стройки
 # Человек идёт рядом, Safety под рукой. Перед камерой и лидаром свободно.
 cd "$(dirname "$0")" || exit 1
 set -m  # фоновые процессы — в своих группах, иначе не слышат SIGINT
@@ -42,7 +43,7 @@ if [ "$SEC" != look ]; then
     sleep 2
     kill -0 $BAG 2>/dev/null || { echo "запись bag не началась:"; tail -2 /tmp/bag.log; exit 1; }
 fi
-ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$PWD/track.yaml,$PWD/lane_only.yaml" >/tmp/stack.log 2>&1 &
+ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$PWD/track.yaml,$PWD/${MODE:-lane_only}.yaml" >/tmp/stack.log 2>&1 &
 STACK=$!
 if [ "$SEC" = look ]; then
     sleep 5; python3 grab.py; exit 0
