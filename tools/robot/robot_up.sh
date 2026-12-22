@@ -1,5 +1,7 @@
 #!/bin/bash
 # Agent, лидар и runtime в окнах tmux «robot» (по руководству robocar)
+# сначала отгородиться от чужих роботов в том же домене
+"$(dirname "$0")/isolate.sh"
 if tmux has-session -t robot 2>/dev/null; then
     # перезапуск при вооружённом роботе оставил бы его armed
     "$(dirname "$0")/arm.sh" off >/dev/null 2>&1
