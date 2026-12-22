@@ -21,11 +21,13 @@ class Floor(Bench):
     def __init__(self):
         super().__init__()
         self.pose = None
+        self.spin = 0.0
 
     def on_odom(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         self.pose = (p.x, p.y, yaw)
+        self.spin = msg.twist.twist.angular.z
 
     def run(self, kind, goal):
         self.call(self.mode, ModeSwitch.Request(mode=15))
@@ -56,6 +58,10 @@ class Floor(Bench):
             side = -(x - x0) * math.sin(h0) + (y - y0) * math.cos(h0)
             if (abs(along) if kind == 'go' else abs(turned)) >= target:
                 why = 'цель достигнута'
+                break
+            # закрутило: перепутаны стороны моторов или энкодер/гироскоп (так было 22.12)
+            if abs(self.spin) > 1.0 or (kind == 'go' and abs(turned) > math.radians(30)):
+                why = f'АВАРИЙНЫЙ ОСТАНОВ: крутит ({self.spin:+.2f} рад/с)'
                 break
             if self.status and (self.status.mode != 15 or not self.status.flying):
                 why = 'остановлен: ' + self.state()

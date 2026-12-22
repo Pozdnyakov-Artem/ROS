@@ -46,13 +46,13 @@ def main():
     if not safety_off:
         sys.exit('Safety не снята — моторы не запускаю')
     for pwm in [float(v) for v in sys.argv[2:]] or [1400.0]:
-        for motor, name, out in ((3, 'левый ', 0), (4, 'правый', 2)):
+        for motor, name in ((3, 'левый '), (4, 'правый')):
             start = wheels[-1] if wheels else (0.0, 0.0)
             mav.command(fd, 209, float(motor), 1.0, min(pwm, 1900.0), 2.0, 1.0)
             w, o, _ = state(fd, 2.6)
             wheels = w or wheels
             end = wheels[-1] if wheels else (0.0, 0.0)
-            peak = max((x[out] for x in o), default=0)
+            peak = max((max(x[0], x[2]) for x in o), default=0)
             print(f'{name} ШИМ {pwm:.0f} (выход {peak}): левый энкодер {end[0] - start[0]:+.3f} м, '
                   f'правый {end[1] - start[1]:+.3f} м', flush=True)
             time.sleep(0.4)
