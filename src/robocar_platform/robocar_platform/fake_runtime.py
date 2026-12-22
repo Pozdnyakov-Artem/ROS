@@ -33,6 +33,9 @@ class FakeRuntime(Node):
         self.declare_parameter('safety_released', True)
         self.declare_parameter('hold_delay', 0.05)
         self.declare_parameter('check_sensors', True)
+        # постоянная времени, с которой Rover набирает угловую скорость, с; 0 — сразу.
+        # По записям 22.12 у настоящего робота около 1 с
+        self.declare_parameter('yaw_lag', 0.0)
         get = self.get_parameter
         autopilot = fake_core.Autopilot(get('initial_mode').value, get('initial_armed').value,
                                         get('safety_released').value)
@@ -57,6 +60,7 @@ class FakeRuntime(Node):
         self.create_service(Trigger, '/ap/prearm_check', self.on_prearm)
         self.create_service(SetBool, '/robocar/enable_control', self.on_enable)
         self.create_service(Trigger, '/robocar/check_ready', self.on_check_ready)
+        self.yaw_lag = fake_core.YawLag(get('yaw_lag').value)
         self.sent = None
         self.sent_time = 0.0
         self.create_timer(0.02, self.pump)
@@ -101,7 +105,7 @@ class FakeRuntime(Node):
             msg.twist.linear.x, msg.twist.angular.z = v, w
             self.ap_pub.publish(msg)
         self.robot.ap_commands.clear()
-        velocity = self.robot.ap.velocity(now)
+        velocity = self.yaw_lag.step(self.robot.ap.velocity(now), now)
         if velocity != self.sent or now - self.sent_time >= 0.1:
             self.sent, self.sent_time = velocity, now
             out = Twist()

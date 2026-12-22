@@ -464,3 +464,14 @@ def test_loop_sim_limits():
     loop.mission, loop.linear = 'RUNUP', 0.28
     loop.spin(3.0)
     assert loop.speed() == pytest.approx(0.28)
+
+
+def test_yaw_lag_follows_command_and_stops_at_once():
+    assert fake_core.YawLag(0.0).step((0.1, 0.5), 1.0) == (0.1, 0.5)
+    lag = fake_core.YawLag(1.0)
+    lag.step((0.1, 0.5), 0.0)
+    for i in range(1, 51):
+        v, w = lag.step((0.1, 0.5), i * 0.02)
+    # через одну постоянную времени — 63 % команды
+    assert v == 0.1 and w == pytest.approx(0.316, abs=0.002)
+    assert lag.step((0.0, 0.0), 1.02) == (0.0, 0.0)

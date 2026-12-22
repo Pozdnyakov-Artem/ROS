@@ -1,0 +1,5 @@
+# Привод как у настоящего робота (platform:=fake runtime_limits:=robot, calib:=этот файл):
+# угловую скорость Rover набирает не сразу, оценка по записям заезда 22.12
+fake_runtime:
+  ros__parameters:
+    yaw_lag: 1.0

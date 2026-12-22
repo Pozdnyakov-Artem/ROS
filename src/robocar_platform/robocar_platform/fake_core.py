@@ -32,6 +32,25 @@ class Limits:
             raise ValueError('пределы должны быть конечными и положительными')
 
 
+class YawLag:
+    """Запаздывание рысканья: угловая скорость подходит к команде с постоянной времени tau."""
+
+    def __init__(self, tau):
+        self.tau = tau
+        self.rate = 0.0
+        self.time = None
+
+    def step(self, velocity, now):
+        dt = 0.0 if self.time is None else max(0.0, now - self.time)
+        self.time = now
+        if self.tau <= 0 or velocity == (0.0, 0.0):
+            # останов — сразу, колёса стоят
+            self.rate = velocity[1]
+            return velocity
+        self.rate += (velocity[1] - self.rate) * (1.0 - math.exp(-dt / self.tau))
+        return velocity[0], self.rate
+
+
 class ControlGuard:
     """Приём команды, сторож и ограничение выхода, как core.ControlGuard в r6."""
 

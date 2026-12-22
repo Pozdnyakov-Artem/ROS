@@ -17,6 +17,8 @@ from launch_ros.actions import Node
 SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
 # скорости симулятора, но разгон как в r6: проверка станций на инерционном приводе
 SIM_SPEED_R6_ACCEL = {'max_linear': 0.40, 'max_angular': 1.25}
+# пределы, поднятые на роботе 22.12 (robocar_runtime/core.py), разгон прежний
+ROBOT_LIMITS = {'max_linear': 0.25, 'max_angular': 0.7}
 # с пределами r6 стройка должна знать, что привод поворачивает не быстрее 0.3 рад/с: тогда
 # она сама едет медленнее там, где змейка требует большего (иначе runtime обрежет команду,
 # и робот не успеет отвернуть от блока)
@@ -34,12 +36,14 @@ def stack(context):
         use_sim_time = 'false' if platform == 'robot' else 'true'
     # калибровка цветов с трассы (tools/calib/fit.py) поверх config
     calib = LaunchConfiguration('calib').perform(context)
-    params = [config] + [os.path.expanduser(p) for p in calib.split(',') if p] \
+    over = [os.path.expanduser(p) for p in calib.split(',') if p] \
         + [{'use_sim_time': use_sim_time == 'true'}]
+    params = [config] + over
     limits = LaunchConfiguration('runtime_limits').perform(context)
     # пределы скорости r6 действуют на роботе и в имитации runtime_limits:=r6
     slow_drive = platform == 'robot' or (platform == 'fake' and limits == 'r6')
-    mission_params = params + [R6_STATIONS] if slow_drive else params
+    # файл calib может поднять предел стройки вместе с пределами runtime
+    mission_params = [config, R6_STATIONS] + over if slow_drive else params
     disturb = LaunchConfiguration('disturb').perform(context)
     nodes = []
     sensors = []
@@ -79,7 +83,8 @@ def stack(context):
         # /cmd_vel слушает адаптер симулятора, поэтому команды идут в имитацию runtime
         # по отдельному топику, а она пишет в /sim/cmd_vel
         to_fake = [('cmd_vel', 'fake/cmd_vel')]
-        extra = {'sim': [SIM_LIMITS], 'r6accel': [SIM_SPEED_R6_ACCEL]}.get(limits, [])
+        extra = {'sim': [SIM_LIMITS], 'r6accel': [SIM_SPEED_R6_ACCEL],
+                 'robot': [ROBOT_LIMITS]}.get(limits, [])
         fake_params = params + extra
         nodes += [
             Node(package='robocar_platform', executable='platform', output='screen',
@@ -105,9 +110,10 @@ def generate_launch_description():
         # robot — через прослойку в настоящий robocar_runtime
         DeclareLaunchArgument('platform', default_value='sim', choices=['sim', 'fake', 'robot']),
         # пределы и разгон имитации runtime: r6 — как на роботе, sim — как у симулятора,
-        # r6accel — скорости симулятора с разгоном r6 (0.25 м/с^2, 0.75 рад/с^2)
+        # r6accel — скорости симулятора с разгоном r6 (0.25 м/с^2, 0.75 рад/с^2),
+        # robot — поднятые на роботе 0.25 м/с и 0.7 рад/с с разгоном r6
         DeclareLaunchArgument('runtime_limits', default_value='r6',
-                              choices=['r6', 'sim', 'r6accel']),
+                              choices=['r6', 'sim', 'r6accel', 'robot']),
         # помехи симулятора: off — как раньше; pass, real, real_dark, real_bright, real_blind,
         # glare, sensors — профиль узла disturb, контур слушает /disturbed/...
         DeclareLaunchArgument('disturb', default_value='off'),
