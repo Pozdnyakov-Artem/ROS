@@ -2,7 +2,6 @@
 # Езда по полосе без светофора и станций, с записью bag и ограничением по времени.
 #   lane_run.sh look        — только посмотреть: стек работает, робот не вооружён, кадры в /tmp
 #   lane_run.sh 20          — ехать 20 с, затем Hold и Disarm
-#   MODE=lane_construction lane_run.sh 90 — то же с объездом стройки
 #   MODE=race lane_run.sh 270 — полный заезд: светофор, торможение и все станции
 #   MODE=race,from_parking lane_run.sh 60 — то же с середины трассы (from_construction, from_gate)
 # Человек идёт рядом, Safety под рукой. Перед камерой и лидаром свободно.
