@@ -38,6 +38,9 @@ class ParkingConfig:
     blue_s_margin: int = 35
     blue_chroma_ratio: float = 1.8
     blue_blur: int = 5
+    # клетки светлее асфальта: V не меньше V асфальта перед роботом * blue_value_ratio (на
+    # настоящей трассе клетки бледные, зато заметно светлее асфальта); 0 — не проверять
+    blue_value_ratio: float = 0.0
     # ближний край клеток ищется на линиях вперёд edge_near..edge_far через edge_step
     edge_near: float = 0.45
     edge_far: float = 1.2
@@ -103,6 +106,25 @@ class ParkingConfig:
     still_speed: float = 0.005
     # сдаться, если за столько метров после начала короб и клетка не найдены
     give_up_path: float = 2.0
+    # короба нет (обе клетки пустые или препятствие не похоже на короб): клетки отсчитываются
+    # от дальнего конца ряда, когда он ближе empty_decide м впереди; занята клетка, в которой
+    # лидар видит не меньше marker_points точек; обе пустые — empty_side (+1 дальняя, -1
+    # ближняя). Вблизи конец виден точнее (в 0.7 м пиксель кадра — 2.5 см, в 0.9 м — 4 см),
+    # но ближе 0.6 м ряд сбоку уже вне кадра. 0 — без короба не парковаться
+    empty_decide: float = 0.0
+    empty_side: int = 1
+    # конец ряда ищется на empty_range м вперёд вдоль края: за ним end_gap м совсем без
+    # синего (разделительная линия и блик на бледной клетке короче), перед ним на той же
+    # длине не меньше end_run м уверенно синего (у самого конца клетка в кадре тонкая и
+    # бледнеет, поэтому вплотную к нему достаточно следов синего)
+    empty_range: tuple = (0.2, 1.5)
+    end_gap: float = 0.30
+    end_run: float = 0.12
+    # полоса у самого края клеток: предмет в глубине клетки её от камеры не закрывает
+    end_depth: tuple = (0.04, 0.22)
+    # точки лидара в клетке: отступ от её границ вдоль ряда и глубина от края клеток
+    cell_inset: float = 0.08
+    cell_depth: tuple = (0.10, 0.62)
 
     def validate(self):
         positive = (self.camera_height, self.camera_hfov, self.edge_step, self.edge_angle,
@@ -119,6 +141,15 @@ class ParkingConfig:
         if not all(len(p) == 2 and p[0] < p[1] for p in pairs[:6]) \
                 or len(pairs[6]) != 2 or len(pairs[7]) != 2:
             raise ValueError('диапазоны задаются парами (меньшее, большее)')
+        if len(self.empty_range) != 2 or not 0 < self.empty_range[0] < self.empty_range[1] \
+                or len(self.cell_depth) != 2 or not 0 <= self.cell_depth[0] < self.cell_depth[1] \
+                or len(self.end_depth) != 2 or not 0 <= self.end_depth[0] < self.end_depth[1]:
+            raise ValueError('empty_range, cell_depth и end_depth — пары (меньшее, большее)')
+        if min(self.empty_decide, self.blue_value_ratio) < 0 \
+                or self.empty_side not in (-1, 1) or min(self.end_gap, self.end_run) <= 0 \
+                or not 0 <= self.cell_inset < self.cell_pitch / 2:
+            raise ValueError('empty_decide и blue_value_ratio >= 0, empty_side +-1, '
+                             'end_gap и end_run > 0, cell_inset меньше половины клетки')
         if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1 \
                 or not 0 <= self.gap_tape <= 1 or not 0 <= self.gap_blue <= 1:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1, доли gap_* в [0, 1]')
@@ -179,11 +210,13 @@ def blue_mask(image, cfg):
         image = cv2.medianBlur(image, cfg.blue_blur)
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     colour = chroma(image)
-    _, tint, sat = lane_floor(hsv, colour, cfg)
+    value, tint, sat = lane_floor(hsv, colour, cfg)
     lower = np.array(cfg.blue_lower, np.uint8)
     lower[1] = min(255, max(cfg.blue_lower[1], int(sat + cfg.blue_s_margin)))
     mask = cv2.inRange(hsv, lower, np.array(cfg.blue_upper, np.uint8))
     mask[colour < max(cfg.blue_min_chroma, cfg.blue_chroma_ratio * tint)] = 0
+    if cfg.blue_value_ratio > 0:
+        mask[hsv[..., 2] < cfg.blue_value_ratio * value] = 0
     return mask
 
 
@@ -363,6 +396,37 @@ def probe_blue(mask, marker, edge, step, cfg):
     return float(hit[inside].mean())
 
 
+def row_end(mask, edge, cfg, step=0.02):
+    """Дальний конец ряда клеток: метров вперёд вдоль края от base_link или None."""
+    u = np.array([math.cos(edge.angle), math.sin(edge.angle)])
+    n = np.array([-math.sin(edge.angle), math.cos(edge.angle)])
+    along = np.arange(cfg.empty_range[0], cfg.empty_range[1] + 1e-9, step)
+    depth = edge.distance + np.linspace(cfg.end_depth[0], cfg.end_depth[1], 7)
+    aa, dd = np.meshgrid(along, depth, indexing='ij')
+    pts = aa[..., None] * u + dd[..., None] * n
+    hit, inside = sample(mask, pts[..., 0], pts[..., 1], cfg)
+    seen = inside.sum(axis=1) >= 5
+    share = hit.sum(axis=1) / np.maximum(inside.sum(axis=1), 1)
+    blue = seen & (share >= cfg.blue_yes)
+    clear = seen & (share <= cfg.blue_no)
+    gap = max(1, int(round(cfg.end_gap / step)))
+    run = max(1, int(round(cfg.end_run / step)))
+    for i in range(gap, len(along) - gap + 1):
+        if clear[i:i + gap].all() and seen[i - 2:i].all() and not clear[i - 2:i].all() \
+                and blue[i - gap:i].sum() >= run:
+            return float(along[i] - step / 2)
+    return None
+
+
+def cell_points(points, lo, hi, depth):
+    """Сколько точек лидара (система ряда) в клетке lo..hi вдоль ряда на глубине depth."""
+    if points is None or len(points) == 0:
+        return 0
+    pts = np.asarray(points, dtype=float)
+    return int(np.count_nonzero((pts[:, 0] >= lo) & (pts[:, 0] <= hi)
+                                & (pts[:, 1] >= depth[0]) & (pts[:, 1] <= depth[1])))
+
+
 def default_log(text):
     print(f'[parking] {text}', flush=True)
 
@@ -386,6 +450,8 @@ class Parking(Station):
         self.odom = None
         self.marker = None
         self.marker_count = 0
+        # центр короба не измерен, а отсчитан от конца ряда: по лидару его не уточнять
+        self.virtual = False
         self.side = 0
         self.hold_since = None
         self.mask = None
@@ -477,19 +543,30 @@ class Parking(Station):
         if center is not None and center[0] <= self.cfg.decide_ahead:
             marker = rotate([center], edge.angle)[0]
             share = probe_blue(self.mask, marker, edge, +1, self.cfg)
+        virtual = False
         if share is None or self.cfg.blue_no < share < self.cfg.blue_yes:
-            self.votes = []
-            return self.lane(obs)
-        # синий через клетку впереди -> короб в первой (левой) клетке, свободна следующая;
+            # короб не найден: клетки по концу ряда (если разрешено); у конца ряда край
+            # клеток уже не виден, берётся последний найденный
+            choice = self.empty_choice(pts, edge)
+            if choice is None:
+                self.votes = []
+                return self.lane(obs)
+            side, center, note = choice
+            marker = rotate([center], edge.angle)[0]
+            virtual = True
+        else:
+            # синий через клетку впереди -> короб в первой (левой) клетке, свободна следующая
+            side = 1 if share >= self.cfg.blue_yes else -1
+            note = f'синего за ним {share:.2f}'
         # решение — только если несколько кадров подряд согласны
-        side = 1 if share >= self.cfg.blue_yes else -1
-        if self.votes and (self.votes[-1][0] != side
+        if self.votes and (self.votes[-1][0] != side or self.votes[-1][2] != virtual
                            or np.hypot(*(self.votes[-1][1] - center)) > 0.05):
             self.votes = []
-        self.votes.append((side, center))
+        self.votes.append((side, center, virtual))
         if len(self.votes) < self.cfg.decide_frames:
             return self.lane(obs)
         self.side = side
+        self.virtual = virtual
         self.row_yaw = math.atan2(np.mean(np.sin(self.row_yaws[-10:])),
                                   np.mean(np.cos(self.row_yaws[-10:])))
         self.x = self.y = 0.0
@@ -498,14 +575,36 @@ class Parking(Station):
         self.marker = rotate([marker], self.yaw)[0]
         self.marker_count = 1
         cell = 'правая' if self.side > 0 else 'левая'
-        self.log(f'короб: {self.marker[0]:+.2f} вдоль ряда, {self.marker[1]:.2f} вглубь; '
-                 f'синего за ним {share:.2f}; свободна {cell} клетка')
+        what = 'короба нет, отсчёт от конца ряда' if virtual else 'короб'
+        self.log(f'{what}: {self.marker[0]:+.2f} вдоль ряда, {self.marker[1]:.2f} вглубь; '
+                 f'{note}; свободна {cell} клетка')
         self.phase = APPROACH
         return self.on_approach(obs)
 
+    def empty_choice(self, pts, edge):
+        """Клетка без короба: (сторона, условный центр короба в системе ряда, запись) или None."""
+        cfg = self.cfg
+        if cfg.empty_decide <= 0:
+            return None
+        end = row_end(self.mask, edge, cfg)
+        if end is None or end > cfg.empty_decide:
+            return None
+        depth = (edge.distance + cfg.cell_depth[0], edge.distance + cfg.cell_depth[1])
+        pitch, inset = cfg.cell_pitch, cfg.cell_inset
+        near = cell_points(pts, end - 2 * pitch + inset, end - pitch - inset, depth)
+        far = cell_points(pts, end - pitch + inset, end - inset, depth)
+        busy_near, busy_far = near >= cfg.marker_points, far >= cfg.marker_points
+        if busy_near and busy_far:
+            return None
+        side = cfg.empty_side if not (busy_near or busy_far) else (1 if busy_near else -1)
+        # условный короб — в соседней клетке: так цели считаются как от настоящего
+        axis = end - pitch / 2 if side > 0 else end - 1.5 * pitch
+        center = np.array([axis - side * pitch, edge.distance + cfg.marker_depth])
+        return side, center, f'конец ряда в {end:.2f} м, точек лидара в клетках {near} и {far}'
+
     def refine(self, obs, x, y, yaw):
         """Уточнить центр короба по лидару, пока робот почти не вращается."""
-        if obs.scan_xy is None or len(obs.scan_xy) == 0:
+        if self.virtual or obs.scan_xy is None or len(obs.scan_xy) == 0:
             return
         pts = rotate(obs.scan_xy, yaw) + (x, y)
         view = rotate([[self.cfg.lidar_x, 0.0]], yaw)[0] + (x, y)

@@ -149,8 +149,10 @@ def marker_box(occupied):
 
 
 def scan(pose, occupied):
-    """Точки лидара (720 лучей) по коробу в base_link."""
-    box = marker_box(occupied)
+    """Точки лидара (720 лучей) по коробу в base_link; occupied — клетка, свой короб или None."""
+    if occupied is None:
+        return np.empty((0, 2))
+    box = marker_box(occupied) if isinstance(occupied, str) else occupied
     origin = to_world(pose, CFG.lidar_x, 0.0)
     points = []
     for angle in np.linspace(-math.pi, math.pi, 720, endpoint=False):
@@ -515,3 +517,100 @@ def test_parks_with_real_colours_dim_light_and_glare(occupied):
     free = 'right' if occupied == 'left' else 'left'
     held = [pose for t, pose, phase, cmd in log if phase == parking.HOLD]
     assert held and inside(body_world(held[-1]), CELL_X[free], CELL_Y)
+
+
+# настоящая трасса на видео 22.12 и кадрах робота: клетки бледные (S около 75 при S асфальта
+# 54), зато в полтора раза светлее асфальта
+PALE = Scene(asphalt=(100, 86, 79), island=(205, 208, 205), yellow=(127, 177, 208),
+             blue=(175, 133, 123))
+TRACK = replace(CFG, blue_lower=(92, 25, 50), blue_s_margin=5, blue_chroma_ratio=1.15,
+                blue_value_ratio=1.35, empty_decide=0.7)
+
+
+def test_pale_cells_need_value_ratio():
+    pose = (-1.75, LANE_Y, 0.0)
+    image = render(pose, PALE)
+    assert parking.near_edge(parking.blue_mask(image, CFG), CFG) is None
+    edge = parking.near_edge(parking.blue_mask(image, TRACK), TRACK)
+    assert edge is not None and edge.distance == pytest.approx(CELLS[2] - LANE_Y, abs=0.02)
+    # блик на асфальте: светлее, но не насыщеннее асфальта — не клетка
+    glare = replace(PALE, glare=((0.8, 0.5, 0.3, 0.3, 60.0),))
+    far = render((0.5, LANE_Y, 0.0), glare)
+    assert not parking.blue_mask(far, TRACK).any()
+
+
+def test_value_ratio_keeps_sim_cells():
+    pose = (-1.75, LANE_Y, 0.0)
+    old = parking.blue_mask(render(pose), CFG)
+    new = parking.blue_mask(render(pose), replace(CFG, blue_value_ratio=1.35))
+    assert old.any() and np.array_equal(old, new)
+
+
+@pytest.mark.parametrize('x, tolerance', [(-1.5, 0.08), (-1.2, 0.05), (-1.05, 0.03)])
+def test_row_end_measured(x, tolerance):
+    # край клеток найден раньше (у конца ряда его уже не видно), робот едет вдоль ряда
+    edge = parking.near_edge(parking.blue_mask(render((-1.6, LANE_Y, 0.0)), CFG), CFG)
+    end = parking.row_end(parking.blue_mask(render((x, LANE_Y, 0.0)), CFG), edge, CFG)
+    assert end == pytest.approx(CELLS[1] - x, abs=tolerance)
+
+
+def test_row_end_not_at_divider_or_before_cells():
+    # ряд ещё целиком впереди: конец дальше просмотра или найден за второй клеткой
+    pose = (-1.95, LANE_Y, 0.0)
+    mask = parking.blue_mask(render(pose), CFG)
+    edge = parking.near_edge(mask, CFG)
+    end = parking.row_end(mask, edge, CFG)
+    assert end is None or end == pytest.approx(CELLS[1] - pose[0], abs=0.04)
+
+
+def parked_pose(log):
+    return next(pose for _, pose, phase, _ in log if phase == parking.HOLD)
+
+
+def inside_cell(pose, cell):
+    xs, ys = zip(*body_world(pose))
+    return CELL_X[cell][0] < min(xs) and max(xs) < CELL_X[cell][1] \
+        and CELL_Y[0] < min(ys) and max(ys) < CELL_Y[1]
+
+
+def test_empty_cells_skipped_by_default():
+    station, log = simulate(None, seconds=40.0)
+    assert log[-1][2] == 'DONE' and all(phase != parking.HOLD for _, _, phase, _ in log)
+
+
+@pytest.mark.parametrize('scene, cfg', [(SIM, replace(CFG, empty_decide=0.7)), (PALE, TRACK)])
+def test_empty_cells_park_in_far_cell(scene, cfg):
+    station, log = simulate(None, cfg=cfg, scene=scene)
+    assert log[-1][2] == 'DONE' and station.side == 1 and station.virtual
+    assert inside_cell(parked_pose(log), 'right')
+
+
+def test_empty_cells_near_cell_on_request():
+    station, log = simulate(None, cfg=replace(CFG, empty_decide=0.7, empty_side=-1))
+    assert log[-1][2] == 'DONE' and inside_cell(parked_pose(log), 'left')
+
+
+@pytest.mark.parametrize('occupied, free', [('left', 'right'), ('right', 'left')])
+def test_other_obstacle_takes_free_cell(occupied, free):
+    # препятствие не похоже на короб 12 x 18 см: большой блок 30 x 25 см
+    x = MARKER_X[occupied]
+    block = (x - 0.15, x + 0.15, MARKER_Y - 0.12, MARKER_Y + 0.13)
+    assert simulate(block, seconds=40.0)[1][-1][2] == 'DONE'
+    station, log = simulate(block, cfg=replace(CFG, empty_decide=0.7))
+    assert station.virtual and inside_cell(parked_pose(log), free)
+
+
+@pytest.mark.parametrize('occupied', ['left', 'right'])
+def test_box_logic_first_with_fallback_enabled(occupied):
+    station, log = simulate(occupied, cfg=replace(CFG, empty_decide=0.7))
+    assert not station.virtual
+    assert inside_cell(parked_pose(log), 'right' if occupied == 'left' else 'left')
+
+
+@pytest.mark.parametrize('change', [
+    {'empty_side': 0}, {'empty_decide': -1.0}, {'end_gap': 0.0}, {'cell_inset': 0.3},
+    {'empty_range': (1.0, 0.5)}, {'blue_value_ratio': -1.0},
+])
+def test_bad_empty_config_rejected(change):
+    with pytest.raises(ValueError):
+        parking.ParkingConfig(**change).validate()
