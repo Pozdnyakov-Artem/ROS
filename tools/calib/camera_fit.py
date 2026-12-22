@@ -19,7 +19,6 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stack  # noqa: E402
-sys.path.insert(0, os.path.join(stack.ROOT, 'src', 'robocar_platform'))
 from lane_controller import detector  # noqa: E402
 from robocar_platform.lens import rectify, rectify_maps  # noqa: E402
 

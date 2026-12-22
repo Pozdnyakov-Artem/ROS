@@ -1,0 +1,5 @@
+# MODE=race,from_parking — полный заезд, но без светофора и сразу со станции PARKING:
+# ставить на прямую перед парковкой, за 1 м до пунктира
+mission:
+  ros__parameters:
+    start_state: PARKING

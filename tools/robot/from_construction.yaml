@@ -1,0 +1,5 @@
+# MODE=race,from_construction — полный заезд, но без светофора и сразу со станции CONSTRUCTION:
+# ставить робота примерно за 1 м до первого блока
+mission:
+  ros__parameters:
+    start_state: CONSTRUCTION

@@ -9,7 +9,9 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'robocar_mission'))
 sys.path.insert(0, os.path.join(ROOT, 'src', 'lane_controller'))
+sys.path.insert(0, os.path.join(ROOT, 'src', 'robocar_platform'))
 from lane_controller.detector import DetectorConfig  # noqa: E402, I100
+from robocar_mission.brake import BrakeConfig  # noqa: E402
 from robocar_mission.finish import FinishConfig  # noqa: E402
 from robocar_mission.gate import GateConfig  # noqa: E402
 from robocar_mission.light import LightConfig  # noqa: E402
@@ -18,7 +20,7 @@ from robocar_mission.parking import ParkingConfig  # noqa: E402
 DEFAULT_CONFIG = os.path.join(ROOT, 'src', 'robocar_bringup', 'config', 'robocar.yaml')
 # группа параметров узла mission -> класс конфига
 MISSION_GROUPS = {'light': LightConfig, 'parking': ParkingConfig, 'gate': GateConfig,
-                  'finish': FinishConfig}
+                  'finish': FinishConfig, 'brake': BrakeConfig}
 
 
 def flatten(tree, prefix=''):
@@ -59,7 +61,7 @@ def make(cls, values, prefix=''):
 
 
 def configs(paths=(DEFAULT_CONFIG,)):
-    """Конфиги детекторов: lane, light, parking, gate, finish."""
+    """Конфиги детекторов: lane, light, parking, gate, finish, brake."""
     params = load_params(paths)
     mission = params.get('mission', {})
     out = {'lane': make(DetectorConfig, params.get('lane_controller', {}))}

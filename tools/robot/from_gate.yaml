@@ -1,0 +1,5 @@
+# MODE=race,from_gate — полный заезд, но без светофора и сразу со станции GATE:
+# ставить на прямую за 1.2 м до стоп-линии
+mission:
+  ros__parameters:
+    start_state: GATE

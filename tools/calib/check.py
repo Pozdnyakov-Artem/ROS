@@ -1,6 +1,7 @@
 """Какие детекторы стека срабатывают на кадрах с данными порогами (robocar.yaml + calib.yaml).
 
     python3 tools/calib/check.py ~/calib/frames --calib ~/calib/fit/calib.yaml --out ~/calib/check
+Кадры track_capture.sh сняты мимо узла камеры и не выпрямлены: для них --raw.
 """
 
 import argparse
@@ -16,9 +17,10 @@ import frames as frames_module  # noqa: I100
 import labels as labels_module
 from lane_controller.detector import detect  # noqa: I100
 import preview
-from robocar_mission import finish, gate, light, parking
+from robocar_mission import brake, finish, gate, light, parking
+from robocar_platform.lens import rectify, rectify_maps
 
-COLUMNS = ('lane', 'lamps', 'parking', 'stop_line', 'boom', 'checker', 'zone')
+COLUMNS = ('lane', 'lamps', 'parking', 'stop_line', 'boom', 'checker', 'zone', 'brake')
 
 
 def place(name):
@@ -62,6 +64,9 @@ def run_frame(image, cfg):
     res['checker'] = '' if near is None else f'{near:.2f} м'
     share = finish.zone_fraction(image, fc)
     res['zone'] = f'{share:.2f}' + (' ДА' if share >= fc.zone_fraction else '') if share else ''
+    near, far = brake.zone_edges(image, cfg['brake'])
+    res['brake'] = '' if near is None and far is None else \
+        ' '.join('-' if d is None else f'{d:.2f}' for d in (near, far)) + ' м'
     return res, lamps
 
 
@@ -69,12 +74,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument('frames', help='папка кадров (frames.py) или bag')
     parser.add_argument('--config', default=stack.DEFAULT_CONFIG, help='robocar.yaml')
-    parser.add_argument('--calib', help='calib.yaml от fit.py (поверх config)')
+    parser.add_argument('--calib', nargs='+', default=[], help='файлы параметров поверх config')
+    parser.add_argument('--raw', action='store_true', help='выпрямить кадры (camera.lens_* из calib)')
     parser.add_argument('--labels', help='разметка: рамки на превью')
     parser.add_argument('--out', help='папка для таблицы и превью')
     parser.add_argument('--every', type=int, default=1, help='каждый N-й кадр')
     args = parser.parse_args()
-    cfg = stack.configs([args.config] + ([args.calib] if args.calib else []))
+    cfg = stack.configs([args.config] + args.calib)
+    lens = stack.load_params(args.calib).get('camera', {}) if args.raw else None
     boxes = labels_module.load(args.labels)[0] if args.labels else {}
     if frames_module.is_bag(args.frames):
         bag = os.path.basename(os.path.normpath(args.frames))
@@ -89,6 +96,10 @@ def main():
     # светофор по порядку кадров каждого места: где был бы старт (3 зелёных подряд)
     starts = {}
     for name, stamp, image in source:
+        if lens:
+            image = rectify(image, rectify_maps(image.shape[1], image.shape[0],
+                                                cfg['lane'].camera_hfov, lens['lens_f'],
+                                                lens['lens_k']))
         res, lamps = run_frame(image, cfg)
         rows.append(dict(name=name, **res))
         key = place(name)
@@ -102,7 +113,8 @@ def main():
         if args.out:
             notes = {1: [res['lane']], 2: [res['lamps']], 3: [res['parking']],
                      4: [f'line {res["stop_line"]}', f'boom {res["boom"]}'],
-                     5: [f'checker {res["checker"]}', f'zone {res["zone"]}']}
+                     5: [f'checker {res["checker"]}', f'zone {res["zone"]}',
+                         f'brake {res["brake"]}']}
             notes = {k: [v.replace('край', 'edge').replace('светлый пол', 'floor')
                          .replace('СТАРТ', 'START').replace('ДА', 'YES').replace('нет', '-')
                          .replace(' м', 'm').replace(' гр', 'deg') for v in vals]
@@ -119,7 +131,7 @@ def main():
             writer.writerows(rows)
     # сводка по местам: сколько кадров, на скольких сработал каждый детектор
     print(f'{"место":24s} {"кадров":>6s}  полоса(пара/одна/нет)  лампы(К/Ж/З)  '
-          'парковка(край/старт)  стоп-линия  стрела(закр/откр)  клетки  зона')
+          'парковка(край/старт)  стоп-линия  стрела(закр/откр)  клетки  зона  торможение')
     by_name = {row['name']: row for row in rows}
     for key, items in groups.items():
         part = [by_name[name] for name in items]
@@ -132,7 +144,7 @@ def main():
               f'  {lamps[0]}/{lamps[1]}/{lamps[2]:<8d}  {park[0]}/{park[1]:<17d}'
               f'  {sum(bool(r["stop_line"]) for r in part):<10d}  {boom[0]}/{boom[1]:<14d}'
               f'  {sum(bool(r["checker"]) for r in part):<6d}  '
-              f'{sum("ДА" in r["zone"] for r in part)}')
+              f'{sum("ДА" in r["zone"] for r in part):<4d}  {sum(bool(r["brake"]) for r in part)}')
     for key, (_, _, start, seen) in starts.items():
         if seen:
             print(f'{key}: светофор — ' + (f'старт на кадре {start}' if start else 'старта нет'))
