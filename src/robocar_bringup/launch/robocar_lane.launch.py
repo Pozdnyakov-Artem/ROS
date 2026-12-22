@@ -63,7 +63,7 @@ def stack(context):
         sensors = [('/imu', '/ap/imu/experimental/data')]
         if LaunchConfiguration('camera').perform(context) == 'true':
             nodes.append(Node(package='robocar_platform', executable='camera', output='screen',
-                              parameters=[{'fps': float(
+                              parameters=params + [{'fps': float(
                                   LaunchConfiguration('camera_fps').perform(context))}]))
     # sim: защита пишет прямо в /cmd_vel; fake и robot: в прослойку runtime
     safety_out = [] if platform == 'sim' else [('cmd_vel', 'cmd_vel_safe')]

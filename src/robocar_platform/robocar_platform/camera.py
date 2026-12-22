@@ -9,6 +9,7 @@ import cv2
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from robocar_platform.lens import rectify, rectify_maps
 from sensor_msgs.msg import Image
 
 
@@ -22,6 +23,12 @@ class Camera(Node):
         self.fps = float(self.declare_parameter('fps', 15.0).value)
         self.fourcc = str(self.declare_parameter('fourcc', 'MJPG').value)
         self.frame_id = self.declare_parameter('frame_id', 'camera_optical_frame').value
+        # выпрямление (lens.py); lens_f = 0 — кадр как есть
+        lens_f = float(self.declare_parameter('lens_f', 0.0).value)
+        lens_k = float(self.declare_parameter('lens_k', 0.0).value)
+        hfov = float(self.declare_parameter('hfov', 2.0071286).value)
+        self.maps = rectify_maps(self.width, self.height, hfov, lens_f, lens_k) \
+            if lens_f > 0 else None
         self.publisher = self.create_publisher(Image, '/camera/image_raw', qos_profile_sensor_data)
         self.running = True
         self.sent = 0
@@ -76,6 +83,8 @@ class Camera(Node):
             due = max(due + period, now + 0.5 * period)
             if frame.shape[1] != self.width or frame.shape[0] != self.height:
                 frame = cv2.resize(frame, (self.width, self.height))
+            if self.maps is not None:
+                frame = rectify(frame, self.maps)
             msg = Image()
             msg.header.stamp = self.get_clock().now().to_msg()
             msg.header.frame_id = self.frame_id
