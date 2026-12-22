@@ -30,6 +30,10 @@ def masks(image, cfg):
     h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     lane, lc = cfg['lane'], cfg['light']
     lit = (v >= lc.min_value) & (s >= lc.min_saturation)
+    # как в gate.stop_lines: белое ярче асфальта (нижний квартиль V нижней половины кадра)
+    gc = cfg['gate']
+    white_from = max(gc.white_min_value,
+                     np.percentile(v[v.shape[0] // 2:], 25) + gc.white_contrast)
     return {
         'lane_yellow': cv2.inRange(hsv, lane.yellow_lower, lane.yellow_upper) > 0,
         'lane_white': cv2.inRange(hsv, lane.white_lower, lane.white_upper) > 0,
@@ -38,7 +42,7 @@ def masks(image, cfg):
         'light_green': lit & hue_in(h, lc.green_hue),
         'parking_blue': parking.blue_mask(image, cfg['parking']) > 0,
         'island_floor': parking.light_mask(image, cfg['parking']) > 0,
-        'stop_line': gate.white_mask(image, cfg['gate']),
+        'stop_line': (s <= gc.white_max_saturation) & (v >= white_from),
         'boom_red': gate.red_mask(image, cfg['gate']),
         'checker_white': checker_points(image, cfg['finish']),
         'finish_zone': cv2.inRange(hsv, np.array(cfg['finish'].zone_lower, np.uint8),

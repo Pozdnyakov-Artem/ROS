@@ -53,8 +53,9 @@ def run_frame(image, cfg):
     gc = cfg['gate']
     line = gate.stop_line_distance(image, gc)
     res['stop_line'] = '' if line is None else f'{line:.2f} м'
-    down, up, _ = gate.boom_pixels(image, gc)
-    state = gate.boom_state(down, up, gc)
+    view = gate.boom_pixels(image, gc)
+    down, up = view.down, view.up
+    state = gate.boom_state(view, gc)
     res['boom'] = f'{state or "-"} ({down}/{up})' if (down or up) else ''
     fc = cfg['finish']
     near = finish.checker_distance(image, fc)
