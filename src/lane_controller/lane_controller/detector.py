@@ -71,6 +71,10 @@ class DetectorConfig:
     # баланс белого для masks: contrast: синий канал умножается на blue_gain. На трассе свет из
     # окон синеватый, белая краска выходит с R/B 0.85..0.92, жёлтая — всего 0.98..1.4
     blue_gain: float = 1.0
+    # одиночная левая (жёлтая) лента считается границей, если на ближней дуге она не правее
+    # left_beside радиан от курса. -0.1 — только слева; больше 0 — и прямо перед роботом:
+    # робот довернул к внутренней границе шпильки, и от неё надо уходить вправо
+    left_beside: float = -0.1
 
     def validate(self):
         if not (0 <= self.roi_top < self.roi_bottom <= 1
@@ -97,7 +101,8 @@ class DetectorConfig:
         if not (0 < self.white_contrast <= 255 and 0 < self.yellow_contrast <= 255
                 and 0 <= self.white_relative < 1 and 0 <= self.yellow_relative < 1
                 and 0 <= self.white_max_yellow <= self.yellow_min_yellow <= 10
-                and 0 <= self.white_tint <= 1 and 0.3 <= self.blue_gain <= 2):
+                and 0 <= self.white_tint <= 1 and 0.3 <= self.blue_gain <= 2
+                and -0.5 <= self.left_beside <= 0.8):
             raise ValueError('invalid tape contrast thresholds')
         for low, high in ((self.yellow_lower, self.yellow_upper),
                           (self.white_lower, self.white_upper)):
@@ -351,7 +356,7 @@ def beside(trace, side, cfg):
     if radius > cfg.target_radius + 0.08:
         return False
     shift = np.arcsin(cfg.lane_width_m / 2 / radius)
-    return center + shift >= SIDE_MIN if side == 'right' else center - shift <= -SIDE_MIN
+    return center + shift >= SIDE_MIN if side == 'right' else center - shift <= cfg.left_beside
 
 
 def single(arcs, angles, cfg, hint):

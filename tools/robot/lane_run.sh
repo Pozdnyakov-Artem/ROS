@@ -24,6 +24,8 @@ stop() {
 }
 trap stop EXIT
 trap 'exit 1' INT TERM
+# и стеку, и записи: кадры камеры не помещаются в общую память Fast DDS по умолчанию
+export FASTDDS_DEFAULT_PROFILES_FILE=$PWD/fastdds.xml
 if [ "$SEC" != look ]; then
     case "$SEC" in ''|*[!0-9]*) echo "использование: $0 look | секунды"; exit 1 ;; esac
     timeout 8 ros2 service call /ap/arm_motors ardupilot_msgs/srv/ArmMotors '{arm: true}' | tail -1
@@ -33,12 +35,13 @@ if [ "$SEC" != look ]; then
     sleep 5
     mkdir -p ~/bags
     OUT=~/bags/lane_$(date +%m%d_%H%M%S)
-    ros2 bag record -o "$OUT" /camera/image_raw /scan /odom /cmd_vel /lane/cmd_vel /ap/status \
+    ros2 bag record -o "$OUT" --topics /camera/image_raw /scan /odom /cmd_vel /lane/cmd_vel /ap/status \
         /ap/imu/experimental/data /mission/state /platform/status /safety/stop_reason \
         /lane_controller/telemetry >/tmp/bag.log 2>&1 &
     BAG=$!
+    sleep 2
+    kill -0 $BAG 2>/dev/null || { echo "запись bag не началась:"; tail -2 /tmp/bag.log; exit 1; }
 fi
-export FASTDDS_DEFAULT_PROFILES_FILE=$PWD/fastdds.xml
 ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$PWD/track.yaml,$PWD/lane_only.yaml" >/tmp/stack.log 2>&1 &
 STACK=$!
 if [ "$SEC" = look ]; then
