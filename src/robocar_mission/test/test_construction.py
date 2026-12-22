@@ -159,7 +159,8 @@ def test_bad_config_rejected():
                    {'confirm_scans': 0}, {'rival_ratio': 0.5}, {'count_share': 0.0},
                    {'turn_lag': -0.1}, {'exit_settle': -0.01}, {'max_blind_path': 0.0},
                    {'path_share': 1.0}, {'median_window': 4}, {'angular_accel': 0.0},
-                   {'min_speed': 0.2}):
+                   {'min_speed': 0.2}, {'layout_sigma': -0.01}, {'pass_gap': 0.0},
+                   {'corridor_stop': 0.5}, {'corridor_budget': 0.0}):
         with pytest.raises(ValueError):
             ConstructionConfig(**kwargs).validate()
     CFG.validate()
@@ -225,7 +226,7 @@ def test_find_blocks_gives_side_and_pose(side):
     for true in ((-0.7, 0.2, -0.4), (-0.6, -0.1, 0.5), (-0.4, 0.0, 0.0), (-1.0, 0.3, -0.6)):
         found = construction.find_blocks(lidar(true, boxes_of(side, [marker]), rng), CFG)
         assert found is not None
-        pose, found_side = found
+        pose, found_side, _ = found
         assert found_side == side
         assert pose[:2] == pytest.approx(true[:2], abs=0.025)
         assert pose[2] == pytest.approx(true[2], abs=0.04)
@@ -551,6 +552,188 @@ def test_releases_after_extra_distance_when_lane_is_lost():
     assert seen['done'] and lost['done']
     assert lost['released'][0] - seen['released'][0] == pytest.approx(CFG.release_extra,
                                                                       abs=0.03)
+
+
+# расстановка на настоящей трассе 22.12 по видео (первый блок справа): блоки стоят вплотную
+# к лентам, шаг меньше регламентного
+TRACK = ((0.0, -0.236, 0.0435, 0.090), (0.452, 0.233, 0.045, 0.089),
+         (0.866, -0.230, 0.040, 0.091))
+# настройки для робота, как в tools/robot/race.yaml
+ROBOT = ConstructionConfig(max_angular=0.6, block_spacing=0.45, block_offset=0.21,
+                           layout_sigma=0.03, turn_lag=0.8, heading_gain=2.0,
+                           corridor_stop=0.38, corridor_slow=0.48)
+
+
+def track_boxes(side, shifts=((0.0, 0.0),) * 3):
+    return [(x + dx, -side * (y + dy), hx, hy)
+            for (x, y, hx, hy), (dx, dy) in zip(TRACK, shifts)]
+
+
+@pytest.mark.parametrize('side', [1, -1])
+def test_fixed_layout_misses_blocks_of_the_real_track(side):
+    # почему нужна подстройка: по точной разметке настоящие блоки почти не узнаются
+    rng = np.random.default_rng(20)
+    found = [construction.find_blocks(lidar((-0.6, 0.0, 0.0), track_boxes(side), rng), CFG)
+             for _ in range(20)]
+    assert sum(item is not None for item in found) < 10
+
+
+@pytest.mark.parametrize('side', [1, -1])
+def test_layout_is_estimated_from_scan(side):
+    rng = np.random.default_rng(21)
+    marker = (0.49, 0.87, 0.06, 0.09)
+    for boxes, truth in ((track_boxes(side), (0.452, 0.414, 0.236, 0.233, 0.230)),
+                         (boxes_of(side), (0.49, 0.49, 0.188, 0.188, 0.188))):
+        layouts = []
+        for _ in range(15):
+            scan = construction.smooth_scan(
+                lidar((-0.6, 0.05, 0.1), boxes + [marker], rng), ROBOT)
+            pose, found_side, layout = construction.find_blocks(scan, ROBOT)
+            assert found_side == side
+            assert pose[0] == pytest.approx(-0.6, abs=0.03)
+            assert pose[2] == pytest.approx(0.1, abs=0.08)
+            layouts.append(layout)
+        # шаги видны хорошо, смещения от оси — с точностью до общего сдвига и перекоса
+        assert np.mean(layouts, axis=0)[:2] == pytest.approx(truth[:2], abs=0.03)
+        assert np.mean(layouts, axis=0)[2:] == pytest.approx(truth[2:], abs=0.045)
+
+
+def test_far_block_is_not_matched_by_its_hidden_face():
+    # передняя грань блока, у которого шаг больше ожидаемого, рядом с задней гранью модели:
+    # подгонка не должна сокращать шаг на длину блока
+    rng = np.random.default_rng(22)
+    for _ in range(20):
+        scan = construction.smooth_scan(lidar((-0.79, 0.0, 0.0), boxes_of(1), rng), ROBOT)
+        _, _, layout = construction.find_blocks(scan, ROBOT)
+        assert layout[1] > 0.44
+
+
+def test_adjusted_layout_still_rejects_other_scenes():
+    rng = np.random.default_rng(3)
+    pose = (-0.6, 0.0, 0.0)
+    one = boxes_of(1)[:1]
+    wall = [(0.5, 0.0, 0.01, 1.0)]
+    stray = track_boxes(1) + [(0.25, 0.05, 0.05, 0.05)]
+    # шаг больше допустимого отклонения
+    wide = [(1.35 * x, y, hx, hy) for x, y, hx, hy in track_boxes(1)]
+    for boxes in ([], one, wall, one + wall, stray, wide):
+        assert construction.find_blocks(lidar(pose, boxes, rng), ROBOT) is None
+
+
+@pytest.mark.parametrize('side', [1, -1])
+def test_adjusted_path_keeps_gap_to_each_block(side):
+    layout = (0.45, 0.41, 0.236, 0.20, 0.23)
+    centers = construction.block_centers(side, ROBOT, layout)
+    for (bx, by), offset in zip(centers, layout[2:]):
+        y, heading, _ = construction.path(bx + ROBOT.phase, side, ROBOT, None, layout)
+        gap = abs(y) + offset - ROBOT.block_width / 2 - ROBOT.robot_half_width
+        assert y * by < 0 and abs(heading) < 1e-6
+        assert gap == pytest.approx(ROBOT.pass_gap, abs=1e-6)
+    xs = np.arange(-0.9, 1.6, 0.002)
+    for entry in (None, (-0.8, 0.19, -0.4)):
+        ys, _, bends = np.array([construction.path(x, side, ROBOT, entry, layout)
+                                 for x in xs]).T
+        assert np.abs(np.diff(ys)).max() < 0.003
+        assert np.abs(np.diff(bends)).max() < 0.5
+    end = construction.path_end(ROBOT, layout)
+    assert construction.path(end + 0.01, side, ROBOT, None, layout) == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('shifts', [((0.0, 0.0),) * 3,
+                                    ((0.0, 0.03), (-0.03, -0.03), (0.03, 0.03)),
+                                    ((0.0, -0.02), (0.03, 0.02), (0.0, 0.0))])
+def test_drives_around_blocks_of_the_real_track(side, shifts):
+    boxes = track_boxes(side, shifts)
+    out = run(side, start=(-1.1, 0.05, -0.1), boxes=boxes, cfg=ROBOT, seed=4, accel=R6_ACCEL,
+              lane_speed=0.11, limits=(0.25, 0.7))
+    assert out['done'] and out['side'] == side
+    assert min(out['clearance']) > 0.045
+    assert out['gate'] > 0.38
+    assert out['wheel'] < 0.30
+
+
+def test_same_settings_drive_around_regulation_layout():
+    for side in (1, -1):
+        out = run(side, start=(-1.1, 0.05, -0.1), cfg=ROBOT, seed=5, accel=R6_ACCEL,
+                  lane_speed=0.11, limits=(0.25, 0.7))
+        assert out['done'] and out['side'] == side
+        assert min(out['clearance']) > 0.06
+        assert out['gate'] > 0.40
+
+
+def test_station_stops_and_turns_away_before_gate_threshold():
+    station = Construction(ROBOT)
+    station.side = 1
+    # второй блок (справа от оси) впереди справа: отворачивать влево, не вперёд
+    pose = (0.2, -0.1, -0.2)
+    assert station.keep_clear(0.60, pose, (0.1, -0.2)) == (0.1, -0.2)
+    slower = station.keep_clear(0.43, pose, (0.1, -0.2))
+    assert slower == pytest.approx((0.05, -0.2))
+    assert station.keep_clear(0.37, pose, (0.1, -0.2)) == (0.0, ROBOT.corridor_turn)
+    # регулятор и сам крутит в нужную сторону быстрее
+    assert station.keep_clear(0.37, pose, (0.1, 0.5)) == (0.0, 0.5)
+    # первый блок слева от оси
+    left = station.keep_clear(0.37, (-0.4, 0.0, 0.2), (0.1, 0.0))
+    assert left == (0.0, -ROBOT.corridor_turn)
+    assert station.note == 'блок 1 в коридоре защиты, отворачиваю на месте'
+    station.keep_clear(0.60, pose, (0.1, 0.0))
+    assert station.note == ''
+
+
+def test_station_does_not_swing_between_two_close_blocks():
+    # отворот от второго блока вводит в коридор третий и обратно: на одном месте робот
+    # поворачивает не больше corridor_budget, а потом медленно едет по траектории
+    station = Construction(ROBOT)
+    station.side = 1
+    swings = 0
+    for k in range(40):
+        yaw = 0.1 * (-1) ** k
+        linear, angular = station.keep_clear(0.37, (0.5, 0.1, yaw), (0.1, 0.2))
+        swings += linear == 0.0
+        if linear > 0:
+            assert (linear, angular) == (ROBOT.min_speed, 0.2)
+    assert 1 <= swings <= 4
+    # проехал дальше: снова можно отворачивать
+    assert station.keep_clear(0.37, (0.6, 0.1, 0.0), (0.1, 0.2))[0] == 0.0
+
+
+@pytest.mark.parametrize('seed', range(3))
+def test_passes_close_blocks_without_getting_stuck(seed):
+    # шаг между вторым и третьим 0.36 м, первый и третий на 3 см ближе к оси: теснее
+    # станция уже не проходит, запаса до порога защиты 0.35 м почти нет. Здесь проверяется,
+    # что робот не качается между двумя блоками до конца попытки
+    for side in (1, -1):
+        boxes = [(0.0, -side * -0.206, 0.0435, 0.09), (0.48, -side * 0.233, 0.045, 0.09),
+                 (0.84, -side * -0.20, 0.04, 0.09)]
+        out = run(side, start=(-1.1, 0.05, -0.1), boxes=boxes, cfg=ROBOT, seed=seed,
+                  accel=R6_ACCEL, lane_speed=0.11, limits=(0.25, 0.7))
+        assert out['done'] and out['time'] < 45
+        assert min(out['clearance']) > 0.01
+        assert out['gate'] > 0.33
+
+
+def test_note_tells_measured_layout():
+    rng = np.random.default_rng(24)
+    station = Construction(ROBOT)
+    for k in range(2):
+        scan = lidar((-0.6, 0.0, 0.0), track_boxes(1), rng)
+        started = station.should_start(mission.Observation(
+            now=1.0 + 0.1 * k, scan_xy=scan, scan_stamp=1.0 + 0.1 * k))
+    assert started
+    # узел читает сообщение после первого шага станции
+    station.step(mission.Observation(now=1.1, scan_xy=scan, scan_stamp=1.1))
+    assert station.note.startswith('первый блок слева в 0.')
+    assert 'шаги 0.4' in station.note
+
+
+def test_corridor_range_matches_gate():
+    rng = np.random.default_rng(23)
+    for pose in ((-0.3, 0.1, 0.3), (0.1, -0.1, 0.5), (-0.6, 0.0, 0.0)):
+        scan = lidar(pose, boxes_of(1), rng)
+        assert construction.corridor_range(scan, CFG) == pytest.approx(gate_range(scan))
+    assert construction.corridor_range(None, CFG) == math.inf
+    assert construction.corridor_range(np.empty((0, 2)), CFG) == math.inf
 
 
 def test_station_is_registered_and_runs_in_mission():
