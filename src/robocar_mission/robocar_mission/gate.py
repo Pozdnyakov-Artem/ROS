@@ -124,8 +124,8 @@ class GateConfig:
         if not 0 < self.line_min_fraction <= 1 or not 0 <= self.confirm_share <= 1 \
                 or not 0 <= self.edge_sharpness <= 1 or not 0 <= self.hidden_share <= 1 \
                 or not 0 <= self.clear_share < 1:
-            raise ValueError('доли line_min_fraction, confirm_share, edge_sharpness, hidden_share, '
-                             'clear_share вне [0, 1]')
+            raise ValueError('доли line_min_fraction, confirm_share, edge_sharpness, '
+                             'hidden_share, clear_share вне [0, 1]')
         if not 0 <= self.line_min_thickness < self.line_max_thickness:
             raise ValueError('нужно 0 <= line_min_thickness < line_max_thickness')
         if not 0 <= self.line_max_angle < 1.0:
