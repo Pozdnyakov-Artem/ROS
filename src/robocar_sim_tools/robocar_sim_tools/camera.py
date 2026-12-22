@@ -1,5 +1,7 @@
 """Помехи для кадра камеры: палитра настоящей трассы, блики, экспозиция, шум, размытие."""
 
+import math
+
 import cv2
 import numpy as np
 from robocar_sim_tools import floor
@@ -153,6 +155,14 @@ class Noise:
         return np.clip(image + noise, 0, 255).astype(np.uint8)
 
 
+def tilt_homography(width, height, hfov, tilt):
+    """Кадр камеры, поднятой на tilt, -> точка исходного кадра (поворот вокруг объектива)."""
+    focal = width / (2 * math.tan(hfov / 2))
+    camera = np.array([[focal, 0, (width - 1) / 2], [0, focal, (height - 1) / 2], [0, 0, 1.0]])
+    c, s = math.cos(tilt), math.sin(tilt)
+    return camera @ np.array([[1.0, 0, 0], [0, c, -s], [0, s, c]]) @ np.linalg.inv(camera)
+
+
 class CameraPipeline:
     """Все помехи камеры по профилю: apply(кадр BGR, поза робота) -> кадр BGR."""
 
@@ -206,6 +216,12 @@ class CameraPipeline:
                 out[top:] = np.clip(work, 0, 255).astype(np.uint8)
         if self.table is not None:
             out = cv2.LUT(out, self.table)
+        if cfg.camera_tilt != 0:
+            # сверху исходный кадр кончается: повторяем край
+            out = cv2.warpPerspective(
+                out, tilt_homography(width, height, cfg.camera_hfov, cfg.camera_tilt),
+                (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REPLICATE)
         if cfg.blur > 0:
             out = cv2.GaussianBlur(out, (0, 0), cfg.blur)
         if self.noise is not None:

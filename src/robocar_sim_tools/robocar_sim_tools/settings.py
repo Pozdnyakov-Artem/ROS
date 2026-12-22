@@ -61,6 +61,8 @@ class Profile:
     camera_height: float = 0.103
     camera_pitch: float = 0.20
     camera_hfov: float = 2.0071286
+    # насколько камера смотрит выше, чем в симуляторе, рад (на роботе 03 — на 0.08)
+    camera_tilt: float = 0.0
     # откуда брать мировую позу: gazebo (gz-transport) или odom (/odom без помех)
     pose_source: str = 'gazebo'
     world: str = 'autorace_2026'
@@ -112,6 +114,8 @@ class Profile:
         if not (0.02 < self.camera_height < 1 and 0 <= self.camera_pitch <= 0.8
                 and 0.2 < self.camera_hfov < 2.6):
             raise ValueError('invalid camera calibration')
+        if abs(self.camera_tilt) > 0.3:
+            raise ValueError('camera_tilt must be in [-0.3, 0.3]')
         if self.pose_source not in ('gazebo', 'odom'):
             raise ValueError('pose_source must be gazebo or odom')
         if not (0 <= self.scan_sigma <= 0.5 and 0 <= self.scan_dropout <= 1):

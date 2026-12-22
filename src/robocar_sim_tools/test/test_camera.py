@@ -182,3 +182,16 @@ def test_shade_changes_floor_brightness_smoothly():
     ratio = out[260:, :, 1].astype(float) / image[260:, :, 1]
     assert ratio.min() > 0.55 and ratio.max() < 1.25 and ratio.std() > 0.01
     assert np.array_equal(out[:190], image[:190])
+
+
+def test_tilted_camera_sees_floor_point_where_geometry_says():
+    back = camera.tilt_homography(640, 480, 2.0071286, 0.08)
+    for ahead, side in ((0.3, 0.0), (0.6, 0.2), (1.5, -0.4)):
+        places = []
+        for pitch in (0.20, 0.12):
+            cam = floor.Camera(640, 480, 2.0071286, 0.06, 0.103, pitch)
+            u, v, w = floor.ground_homography((0, 0, 0, 0, 0, 0), cam) @ np.array(
+                [cam.x + ahead, side, 1.0])
+            places.append((u / w, v / w))
+        u, v, w = back @ np.array([*places[1], 1.0])
+        assert np.allclose((u / w, v / w), places[0], atol=1e-6)
