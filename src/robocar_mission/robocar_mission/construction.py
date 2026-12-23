@@ -1,7 +1,7 @@
 """Станция «Стройка» без ROS: объезд трёх блоков змейкой по лидару."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -28,9 +28,34 @@ class ConstructionConfig:
     # скану, layout_sigma — обычное отклонение от block_spacing и block_offset, м; дальше
     # трёх таких отклонений расстановка не принимается. 0 — расстановка точно по разметке
     layout_sigma: float = 0.0
+    # шаг блоков меняется сильнее смещения (23.12 ставили 0.24..0.54 м): своё отклонение для
+    # шагов, первое приближение шага — по расстоянию между двумя ближними блоками. 0 — как
+    # layout_sigma
+    step_sigma: float = 0.0
     # при уточнённой расстановке амплитуда у каждого блока своя: такая, чтобы между колесом
     # и внутренней гранью блока на вершине змейки оставалось pass_gap (amplitude не нужна)
     pass_gap: float = 0.14
+    # на малом шаге змейка с такой амплитудой круче, чем привод поворачивает на min_speed:
+    # амплитуда уменьшается до bend_share от посильной, но так, чтобы до блока оставалось не
+    # меньше least_gap. 0 — не уменьшать
+    bend_share: float = 0.0
+    least_gap: float = 0.03
+    # если шаг меньше pivot_step, вместо плавной змейки ломаная: прямые через середины
+    # проходов между углами соседних блоков, поперёк прохода, и повороты на месте напротив
+    # блоков. Так проход шире, и следующий блок не попадает в коридор защиты. Наклон прямых
+    # не больше pivot_slope, вершины не дальше pivot_side от оси. 0 — всегда змейка
+    pivot_step: float = 0.0
+    pivot_slope: float = 0.84
+    pivot_side: float = 0.17
+    # поворот на месте: коэффициент, наименьшая скорость (медленнее колёса не страгиваются),
+    # допуск; вершина считается достигнутой за pivot_lead секунд хода до неё
+    pivot_gain: float = 1.5
+    pivot_turn: float = 0.4
+    pivot_tolerance: float = 0.12
+    pivot_lead: float = 0.3
+    # теснее этого шага проезд невозможен (следующий блок в коридоре защиты ближе порога):
+    # станция останавливается и пишет об этом. 0 — ехать при любом шаге
+    least_step: float = 0.0
     # полуширина робота по колёсам
     robot_half_width: float = 0.108
     # змейка оси колёс: амплитуда, сдвиг вершин относительно центров блоков
@@ -125,16 +150,21 @@ class ConstructionConfig:
                     self.max_range, self.cluster_gap, self.max_cluster_size, self.fit_gate,
                     self.inlier_distance, self.max_rms, self.lane_half_width, self.focus_length,
                     self.track_rms, self.max_blind_path, self.corridor_slow,
-                    self.corridor_half_width, self.corridor_turn, self.corridor_budget)
+                    self.corridor_half_width, self.corridor_turn, self.corridor_budget,
+                    self.pivot_slope, self.pivot_side, self.pivot_gain, self.pivot_turn,
+                    self.pivot_tolerance)
         if not all(math.isfinite(v) and v > 0 for v in positive):
             raise ValueError('размеры, скорости и допуски стройки должны быть положительными')
         if not 0 <= self.min_start_distance < self.start_distance:
             raise ValueError('min_start_distance вне [0, start_distance)')
         if min(self.release_extra, self.exit_settle, self.far_weight, self.turn_lag,
-               self.layout_sigma) < 0 \
+               self.layout_sigma, self.step_sigma, self.bend_share, self.least_gap,
+               self.least_step, self.pivot_step, self.pivot_lead) < 0 \
                 or not math.isfinite(self.focus_ahead) or not 0 < self.fit_gain <= 1:
-            raise ValueError('release_extra, exit_settle, far_weight, turn_lag, layout_sigma '
-                             '>= 0, fit_gain в (0, 1]')
+            raise ValueError('release_extra, exit_settle, far_weight, turn_lag, layout_sigma, '
+                             'step_sigma, bend_share, least_gap, least_step, pivot_step, '
+                             'pivot_lead >= 0, '
+                             'fit_gain в (0, 1]')
         if not 0 <= self.corridor_stop < self.corridor_slow:
             raise ValueError('corridor_stop вне [0, corridor_slow)')
         if self.entry_length < self.min_entry:
@@ -162,6 +192,11 @@ def wrap(angle):
 def nominal_layout(cfg):
     """Расстановка по разметке: два шага вдоль полосы и смещения трёх блоков от оси."""
     return (cfg.block_spacing, cfg.block_spacing) + (cfg.block_offset,) * 3
+
+
+def layout_spread(cfg):
+    """Обычные отклонения расстановки от разметки: двух шагов и трёх смещений."""
+    return np.array([cfg.step_sigma or cfg.layout_sigma] * 2 + [cfg.layout_sigma] * 3)
 
 
 def block_centers(side, cfg, layout=None):
@@ -279,7 +314,7 @@ def fit_layout(points, pose, side, cfg, start, sigma, gate=None, iterations=5, l
     gate = cfg.fit_gate if gate is None else gate
     start = np.asarray(start, dtype=float)
     state = np.concatenate((np.asarray(pose, dtype=float), start))
-    pull = np.diag([0.0] * 3 + [(cfg.inlier_distance / 3 / sigma) ** 2] * 5)
+    pull = np.diag(np.concatenate((np.zeros(3), (cfg.inlier_distance / 3 / sigma) ** 2)))
     lidar = np.array([(cfg.lidar_x, 0.0)])
     # как сдвигаются центры блоков (x, y) при изменении шагов и смещений
     move_x = np.array([(0, 0, 0, 0, 0), (1, 0, 0, 0, 0), (1, 1, 0, 0, 0)], dtype=float)
@@ -314,6 +349,20 @@ def fit_layout(points, pose, side, cfg, start, sigma, gate=None, iterations=5, l
     return tuple(state[:3]), tuple(state[3:]), count, rms
 
 
+def third_step(centers, pose, step, side, cfg):
+    """Второй шаг по группе точек там, где может стоять третий блок; не видно — None."""
+    local = to_frame(np.array(centers), pose)
+    ahead = local[:, 0] + cfg.block_length / 2 - step
+    ok = (np.abs(ahead - cfg.block_spacing) <= 3 * cfg.step_sigma) \
+        & (np.abs(local[:, 1] - side * cfg.block_offset) < 0.12)
+    return float(ahead[ok].min()) if ok.any() else None
+
+
+def pose_before_second(pose, layout):
+    """Робот ещё не доехал до середины между первым и вторым блоками."""
+    return pose[0] < layout[0] / 2
+
+
 def find_blocks(scan_xy, cfg):
     """Найти расстановку блоков в скане: (поза робота, side, расстановка) или None."""
     # Гипотезы строятся по парам групп точек на расстоянии первого и второго блоков
@@ -329,11 +378,20 @@ def find_blocks(scan_xy, cfg):
     pair = math.hypot(cfg.block_spacing, 2 * cfg.block_offset)
     slant = math.atan2(2 * cfg.block_offset, cfg.block_spacing)
     nominal = nominal_layout(cfg)
+    spread = layout_spread(cfg)
     found = []
     for i, first in enumerate(centers):
         for j, second in enumerate(centers):
             delta = second - first
-            if i == j or abs(math.hypot(*delta) - pair) > cfg.pair_tolerance:
+            if i == j:
+                continue
+            if cfg.step_sigma > 0:
+                # шаг — по расстоянию между блоками, смещения считаются обычными
+                step = math.sqrt(max(delta @ delta - (2 * cfg.block_offset) ** 2, 0.0))
+                if abs(step - cfg.block_spacing) > 3 * cfg.step_sigma + 0.05:
+                    continue
+                slant = math.atan2(2 * cfg.block_offset, step)
+            elif abs(math.hypot(*delta) - pair) > cfg.pair_tolerance:
                 continue
             for side in (1, -1):
                 # ось полосы в base_link: второй блок смещён от первого на -side * slant
@@ -345,15 +403,18 @@ def find_blocks(scan_xy, cfg):
                          side * cfg.block_offset - (s * first[0] + c * first[1]), th)
                 layout = nominal
                 if cfg.layout_sigma > 0:
+                    if cfg.step_sigma > 0:
+                        # третий блок пока закрыт ближними: считаем, что шаги одинаковые
+                        last = third_step(centers, guess, step, side, cfg)
+                        layout = (step, step if last is None else last) + nominal[2:]
                     pose, layout, count, _ = fit_layout(
-                        points, guess, side, cfg, nominal, cfg.layout_sigma,
+                        points, guess, side, cfg, layout, spread,
                         gate=2 * cfg.fit_gate, iterations=6)
                     if count < cfg.min_points:
                         continue
-                    pose, layout, _, _ = fit_layout(points, pose, side, cfg, layout,
-                                                    cfg.layout_sigma, iterations=3)
-                    if max(abs(a - b) for a, b in zip(layout, nominal)) \
-                            > 3 * cfg.layout_sigma:
+                    pose, layout, _, _ = fit_layout(points, pose, side, cfg, layout, spread,
+                                                    iterations=3)
+                    if (np.abs(np.subtract(layout, nominal)) > 3 * spread).any():
                         continue
                 else:
                     pose, _, _ = fit_pose(points, guess, side, cfg, gate=2 * cfg.fit_gate)
@@ -405,13 +466,37 @@ def quintic(t, length, begin, end):
     return y, dy / length, ddy / length ** 2
 
 
+def pivots(side, cfg, layout):
+    """Вершины ломаной напротив блоков и наклоны двух прямых между ними."""
+    s1, s2, *offsets = layout
+    x = (0.0, s1, s1 + s2)
+    inner = [s * side * (o - cfg.block_width / 2) for s, o in zip((1, -1, 1), offsets)]
+    lines = []
+    for i in range(2):
+        # проход между задним углом блока i и передним углом следующего
+        length = x[i + 1] - x[i] - cfg.block_length
+        width = inner[i + 1] - inner[i]
+        steep = min(cfg.pivot_slope, 2 * cfg.pivot_side / (x[i + 1] - x[i]))
+        slope = -math.copysign(min(steep, length / max(abs(width), 1e-3)), width)
+        lines.append((slope, (inner[i] + inner[i + 1]) / 2 - slope * (x[i] + x[i + 1]) / 2))
+    (k1, b1), (k2, b2) = lines
+    middle = (b2 - b1) / (k1 - k2)
+    return ((0.0, b1), (middle, k1 * middle + b1), (x[2], k2 * x[2] + b2)), (k1, k2)
+
+
 def vertices(side, cfg, layout):
     """Вершины змейки для уточнённой расстановки: (x, y, вторая производная) у блоков."""
     s1, s2 = layout[:2]
+    if min(s1, s2) < cfg.pivot_step:
+        return [(x, y, 0.0) for x, y in pivots(side, cfg, layout)[0]]
     result = []
     for x, offset, sign, span in zip((0.0, s1, s1 + s2), layout[2:], (-side, side, -side),
                                      (s1, (s1 + s2) / 2, s2)):
-        a = max(0.0, cfg.pass_gap + cfg.robot_half_width - (offset - cfg.block_width / 2))
+        inner = offset - cfg.block_width / 2
+        a = max(0.0, cfg.pass_gap + cfg.robot_half_width - inner)
+        if cfg.bend_share > 0:
+            able = cfg.bend_share * cfg.max_angular / cfg.min_speed * (span / math.pi) ** 2
+            a = min(a, max(able, cfg.least_gap + cfg.robot_half_width - inner, 0.0))
         result.append((x + cfg.phase, sign * a, -sign * a * (math.pi / span) ** 2))
     return result
 
@@ -544,6 +629,10 @@ class Construction(Station):
         # что происходит — для журнала узла; turning — робот отворачивает от блока на месте
         self.note = ''
         self.turning = False
+        # ломаная: сколько вершин уже пройдено и поворачивает ли робот на месте сейчас
+        self.broken = False
+        self.corner = 0
+        self.pivoting = False
         # поза, где начался отворот на месте, и сколько с тех пор повёрнуто, рад
         self.turn_pose = None
         self.turned = 0.0
@@ -634,9 +723,15 @@ class Construction(Station):
         if layout is None:
             pose, count, rms = fit_pose(near, guess, self.side, cfg, local=True)
         else:
+            if cfg.step_sigma > 0 and pose_before_second(guess, layout):
+                # третий блок показался не там, где ждали: подгонка его сама не притянет
+                centers = [c.mean(axis=0) for c in split_clusters(near, cfg)]
+                last = third_step(centers, guess, layout[0], self.side, cfg) if centers else None
+                if last is not None and abs(last - layout[1]) > 0.5 * cfg.fit_gate:
+                    layout = (layout[0], last) + tuple(layout[2:])
             # вблизи следующие блоки видно лучше, чем при включении
             pose, layout, count, rms = fit_layout(near, guess, self.side, cfg, layout,
-                                                  cfg.layout_sigma / 3, local=True)
+                                                  layout_spread(cfg) / 3, local=True)
         if count < cfg.min_block_points or rms > cfg.track_rms:
             return
         self.blind = 0.0
@@ -674,20 +769,68 @@ class Construction(Station):
         self.turning = True
         return 0.0, away * max(cfg.corridor_turn, away * angular)
 
+    def broken_line(self, obs, pose, cfg):
+        """Команда на ломаной между блоками; None — заход и выход идут по обычному пути."""
+        points, slopes = pivots(self.side, cfg, self.layout)
+        # курс после каждой вершины: две прямые и выход вдоль полосы
+        courses = [math.atan(slopes[0]), math.atan(slopes[1]), 0.0]
+        x, y, th = pose
+        if self.corner < 3 and not self.pivoting:
+            arrive = 0.0 if self.corner == 0 else courses[self.corner - 1]
+            left = (points[self.corner][0] - x) / math.cos(arrive)
+            if left <= max(obs.speed, 0.0) * cfg.pivot_lead:
+                self.pivoting = True
+                self.corner += 1
+        if self.pivoting:
+            error = wrap(courses[self.corner - 1] - predict(pose, 0.0, obs.yaw_rate, 0.2)[2])
+            if abs(error) > cfg.pivot_tolerance:
+                rate = min(cfg.max_angular, max(cfg.pivot_turn, cfg.pivot_gain * abs(error)))
+                return 0.0, math.copysign(rate, error)
+            self.pivoting = False
+        if self.corner in (0, 3):
+            return None
+        # прямая: гасить уход вбок и держать курс
+        k = slopes[self.corner - 1]
+        px, py = points[self.corner - 1]
+        x, y, th = predict(pose, max(obs.speed, 0.0), obs.yaw_rate, 0.3)
+        cross = (y - py - k * (x - px)) * math.cos(courses[self.corner - 1])
+        approach = max(-0.3, min(0.3, math.atan(cross / cfg.lookahead)))
+        error = wrap(courses[self.corner - 1] - approach - th)
+        turn = max(-cfg.max_angular, min(cfg.max_angular, cfg.heading_gain * error))
+        return cfg.speed * max(0.6, math.cos(error)), turn
+
     def step(self, obs):
         if self.new_scan(obs):
             self.correct(obs)
         pose = self.from_odom(obs.x, obs.y, obs.yaw)
         cfg = self.cfg
+        if self.layout is not None and not self.broken and pose[0] < -cfg.min_entry \
+                and min(self.layout[:2]) < cfg.pivot_step:
+            # издалека третий блок закрыт, шаги уточняются до самого первого блока; дальше
+            # способ проезда уже не меняется
+            self.broken = True
+            self.note = (f'тесно, шаги {self.layout[0]:.2f} и {self.layout[1]:.2f} м: '
+                         'еду с поворотами на месте')
         # блоки давно не находятся там, где должны быть: поза потеряна, вслепую не ехать
         if self.blind > cfg.max_blind_path:
             return None
+        # path() рисует ломаную или змейку по pivot_step
+        cfg = replace(cfg, pivot_step=math.inf if self.broken else 0.0)
         done = path_end(cfg, self.layout) + cfg.exit_settle
         # после выхода управление возвращается регулятору, когда он видит полосу
         if pose[0] >= done and (obs.lane_error is not None
                                 or pose[0] >= done + cfg.release_extra):
             return None
+        if self.layout is not None and min(self.layout[:2]) < cfg.least_step \
+                and pose[0] < -cfg.min_entry:
+            self.note = (f'блоки стоят слишком тесно: шаги {self.layout[0]:.2f} и '
+                         f'{self.layout[1]:.2f} м, нужно от {cfg.least_step:.2f}; стою')
+            return 0.0, 0.0
+        if self.broken:
+            command = self.broken_line(obs, pose, cfg)
+            if command is not None:
+                return command
         command = steer(pose, self.side, cfg, obs.speed, obs.yaw_rate, self.entry, self.layout)
-        if cfg.corridor_stop > 0:
+        if cfg.corridor_stop > 0 and not self.broken:
             command = self.keep_clear(corridor_range(obs.scan_xy, cfg), pose, command)
         return command

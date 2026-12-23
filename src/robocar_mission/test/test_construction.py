@@ -1,3 +1,4 @@
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -747,3 +748,62 @@ def test_station_is_registered_and_runs_in_mission():
     command = m.step(observation((-0.6, 0.0, 0.0), 1, rng, 2.0))
     assert m.state == 'CONSTRUCTION'
     assert command[0] > 0
+
+
+# блоки поставили теснее, чем 22.12 (tools/robot/race.yaml)
+CLOSE = replace(ROBOT, max_angular=0.7, min_speed=0.08, corridor_turn=0.5, block_spacing=0.38,
+                step_sigma=0.055, pivot_step=0.37, least_step=0.27)
+
+
+def close_boxes(side, first, second, offset=0.21):
+    return [(x, -side * -y, 0.0425, 0.09) for x, y in
+            ((0.0, offset), (first, -offset), (first + second, offset))]
+
+
+@pytest.mark.parametrize('steps', [(0.25, 0.24), (0.33, 0.33), (0.40, 0.46), (0.50, 0.31)])
+@pytest.mark.parametrize('side', [1, -1])
+def test_steps_are_measured_in_wide_range(side, steps):
+    rng = np.random.default_rng(3)
+    found = construction.find_blocks(
+        lidar((-0.7, 0.05, 0.0), close_boxes(side, *steps), rng), CLOSE)
+    assert found is not None and found[1] == side
+    assert found[2][:2] == pytest.approx(steps, abs=0.03)
+
+
+@pytest.mark.parametrize('steps', [(0.33, 0.33), (0.36, 0.36), (0.40, 0.33), (0.33, 0.46)])
+def test_broken_line_passes_gaps_across(steps):
+    layout = (*steps, 0.21, 0.21, 0.21)
+    points, slopes = construction.pivots(1, CLOSE, layout)
+    centers = construction.block_centers(1, CLOSE, layout)
+    for (x, y), block in zip(points, centers):
+        # вершина на свободной стороне и колёса не дальше ленты
+        assert y * block[1] < 0 and abs(y) <= 0.18
+    for i, slope in enumerate(slopes):
+        # от прямой до углов соседних блоков дальше, чем полуширина робота с запасом 3 см
+        for block, corner in ((centers[i], 0.0425), (centers[i + 1], -0.0425)):
+            x, y = block[0] + corner, block[1] - math.copysign(0.09, block[1])
+            line = points[i][1] + slope * (x - points[i][0])
+            assert abs(y - line) * math.cos(math.atan(slope)) > 0.108 + 0.03
+
+
+@pytest.mark.parametrize('side', [1, -1])
+@pytest.mark.parametrize('steps', [(0.34, 0.34), (0.36, 0.36)])
+def test_passes_close_blocks_with_turns_in_place(side, steps):
+    out = run(side, start=(-1.1, 0.05, -0.1), boxes=close_boxes(side, *steps), cfg=CLOSE,
+              accel=(0.25, 0.75), lane_speed=0.11, limits=(0.25, 0.7))
+    assert out['done'] and min(out['clearance']) > 0.03 and out['gate'] > 0.35
+
+
+def test_usual_layout_is_driven_without_turns_in_place():
+    station = Construction(CLOSE)
+    station.side, station.layout = 1, (0.40, 0.46, 0.21, 0.21, 0.21)
+    station.entry = (-0.7, 0.0, 0.0)
+    station.step(mission.Observation(now=0.1, x=-0.6, y=0.0, yaw=0.0, lane_linear=0.09))
+    assert not station.broken
+
+
+def test_too_close_blocks_stop_the_station():
+    out = run(1, start=(-1.1, 0.05, -0.1), boxes=close_boxes(1, 0.25, 0.24), cfg=CLOSE,
+              accel=(0.25, 0.75), lane_speed=0.11, limits=(0.25, 0.7), limit=25.0)
+    assert out['active'] and not out['done']
+    assert out['gate'] > 0.35 and out['pose'][0] < -0.3
