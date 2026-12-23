@@ -50,7 +50,11 @@ if [ "$SEC" != look ]; then
     sleep 2
     kill -0 $BAG 2>/dev/null || { echo "запись bag не началась:"; tail -2 /tmp/bag.log; exit 1; }
 fi
-ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$CALIB" >/tmp/stack.log 2>&1 &
+# журнал — не в /tmp: он пропадает, если выключить питание
+mkdir -p ~/logs
+LOG=~/logs/stack_$(date +%m%d_%H%M%S).log
+ln -sf "$LOG" /tmp/stack.log
+ros2 launch robocar_bringup robocar_lane.launch.py platform:=robot calib:="$CALIB" >"$LOG" 2>&1 &
 STACK=$!
 if [ "$SEC" = look ]; then
     sleep 5; python3 grab.py; exit 0
