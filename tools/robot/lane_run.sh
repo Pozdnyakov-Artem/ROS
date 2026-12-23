@@ -59,5 +59,7 @@ STACK=$!
 if [ "$SEC" = look ]; then
     sleep 5; python3 grab.py; exit 0
 fi
-sleep $((SEC + 5))
+# не просто sleep: пока он идёт, bash не выполняет trap, и Ctrl+C не останавливал заезд
+sleep $((SEC + 5)) &
+wait $!
 echo "записано: $OUT"

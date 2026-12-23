@@ -22,7 +22,9 @@ ROBOT_LIMITS = {'max_linear': 0.25, 'max_angular': 0.7}
 # с пределами r6 стройка должна знать, что привод поворачивает не быстрее 0.3 рад/с: тогда
 # она сама едет медленнее там, где змейка требует большего (иначе runtime обрежет команду,
 # и робот не успеет отвернуть от блока)
-R6_STATIONS = {'construction.max_angular': 0.3, 'construction.min_speed': 0.02}
+# файлом, а не словарём: словарь ROS применяет к узлу после всех файлов, и calib его не
+# перекрывал (23.12 на роботе стройка ехала с 0.3 рад/с вместо 0.6 из race.yaml)
+R6_STATIONS = 'r6_stations.yaml'
 # топики датчиков, которые узел помех повторяет в /disturbed/...
 SENSORS = ('/camera/image_raw', '/scan', '/odom', '/imu')
 
@@ -43,7 +45,8 @@ def stack(context):
     # пределы скорости r6 действуют на роботе и в имитации runtime_limits:=r6
     slow_drive = platform == 'robot' or (platform == 'fake' and limits == 'r6')
     # файл calib может поднять предел стройки вместе с пределами runtime
-    mission_params = [config, R6_STATIONS] + over if slow_drive else params
+    r6 = os.path.join(get_package_share_directory('robocar_bringup'), 'config', R6_STATIONS)
+    mission_params = [config, r6] + over if slow_drive else params
     disturb = LaunchConfiguration('disturb').perform(context)
     nodes = []
     sensors = []
