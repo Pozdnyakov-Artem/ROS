@@ -8,7 +8,7 @@ import cv2
 from geometry_msgs.msg import TwistStamped, Vector3Stamped
 from lane_controller.detector import DetectorConfig, debug_panel, detect
 from lane_controller.guard import Guard, GuardConfig
-from lane_controller.image_codec import from_bgr, to_bgr
+from lane_controller.image_codec import covered, from_bgr, to_bgr
 from lane_controller.pid import PID, PidConfig
 from lane_controller.search import Search, SearchConfig
 from lane_controller.speed import SpeedConfig, SpeedPlanner
@@ -223,8 +223,11 @@ class LaneController(Node):
             held = self.planner.lost(stamp)
             if held is None:
                 fresh = self.pose is not None and time.monotonic() - self.pose[3] < 0.5
-                turn = self.search.step(stamp, self.pose[2] if fresh else None)
-                if turn == 0.0:
+                if covered(image, self.search.config.search_min_contrast):
+                    self.search.reset()
+                    self.stop('camera covered')
+                    label = 'STOP: camera covered'
+                elif (turn := self.search.step(stamp, self.pose[2] if fresh else None)) == 0.0:
                     self.stop('lane lost')
                     label = 'STOP: lane lost'
                 else:
