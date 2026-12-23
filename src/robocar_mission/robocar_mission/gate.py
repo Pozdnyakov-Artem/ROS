@@ -510,7 +510,8 @@ class GateStation(Station):
             if max(turn) - min(turn) > cfg.confirm_max_turn:
                 continue
             if hits[-1][0] - hits[0][0] >= cfg.confirm_travel - 1e-9:
-                return float(np.median([hit[1] for hit in hits]))
+                # чем ближе линия, тем точнее она видна: считаются последние находки
+                return float(np.median([hit[1] for hit in hits[-9:]]))
         return None
 
     def boom_line(self):
