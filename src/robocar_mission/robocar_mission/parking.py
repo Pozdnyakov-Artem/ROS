@@ -11,6 +11,7 @@ from robocar_mission.mission import Station
 FIND = 'FIND'
 APPROACH = 'APPROACH'
 TURN_IN = 'TURN_IN'
+TURN_BACK = 'TURN_BACK'
 ENTER = 'ENTER'
 HOLD = 'HOLD'
 EXIT = 'EXIT'
@@ -556,6 +557,8 @@ class Parking(Station):
         # (путь до конца ряда, расстояние до ряда, курс ряда)
         self.stamp = None
         self.views = []
+        # клетка уже менялась на соседнюю
+        self.changed = False
 
     def see_step(self, obs):
         """Новая находка конца ряда в кадре: добавить в views; True, если она согласуется."""
@@ -826,7 +829,34 @@ class Parking(Station):
         return v, self.heading(yaw, target)
 
     def on_turn_in(self, obs):
-        return self.turn(self.pose(obs)[2], math.pi / 2, ENTER)
+        x, y, yaw = self.pose(obs)
+        command = self.turn(yaw, math.pi / 2, ENTER)
+        if self.phase == ENTER and self.cfg.step_white > 0 and not self.changed \
+                and self.taken(obs, x, y, yaw):
+            # издалека клетка казалась свободной, а вблизи в ней что-то стоит: в соседнюю
+            axis = self.targets()[0]
+            self.changed = True
+            self.side = -self.side
+            self.marker[0] = axis
+            self.views = []
+            self.log('в клетке что-то стоит, еду в соседнюю')
+            self.phase = TURN_BACK
+        return command
+
+    def taken(self, obs, x, y, yaw):
+        """Видит ли лидар предмет в клетке, перед которой стоит робот."""
+        if obs.scan_xy is None or len(obs.scan_xy) == 0:
+            return False
+        cfg = self.cfg
+        axis, _, _ = self.targets()
+        pts = rotate(obs.scan_xy, yaw) + (x, y)
+        front = self.marker[1] - cfg.marker_depth
+        half = cfg.cell_pitch / 2 - 0.06
+        return cell_points(pts, axis - half, axis + half,
+                           (front + 0.05, front + cfg.cell_depth[1])) >= cfg.marker_points
+
+    def on_turn_back(self, obs):
+        return self.turn(self.pose(obs)[2], 0.0, APPROACH)
 
     def on_hold(self, obs):
         self.pose(obs)

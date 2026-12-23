@@ -652,3 +652,26 @@ def test_parks_on_glossy_floor_with_slow_drive(occupied, free, lag):
     assert inside_cell([pose for _, pose, phase, _ in log if phase == parking.HOLD][-1], free)
     t, pose, phase, _ = log[-1]
     assert phase == 'DONE' and abs(pose[1] - LANE_Y) < 0.10 and abs(pose[2]) < 0.35
+
+
+@pytest.mark.parametrize('wrong', ['left', 'right'])
+def test_changes_cell_when_it_is_taken(wrong):
+    # издалека предмет не засчитан: станция выбирает занятую клетку и видит это у входа
+    side = -1 if wrong == 'left' else 1
+
+    class Blind(parking.Parking):
+        def find_step(self, obs):
+            command = super().find_step(obs)
+            if self.phase == parking.APPROACH and self.side != side:
+                axis = self.targets()[0]
+                self.marker[0], self.side = axis, side
+            return command
+
+    original, parking.Parking = parking.Parking, Blind
+    try:
+        station, log = simulate(wrong, cfg=STEP, scene=GLOSSY, lag=0.4)
+    finally:
+        parking.Parking = original
+    assert station.changed and log[-1][2] == 'DONE'
+    held = [pose for _, pose, phase, _ in log if phase == parking.HOLD][-1]
+    assert inside_cell(held, 'right' if wrong == 'left' else 'left')
