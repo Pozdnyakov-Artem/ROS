@@ -7,7 +7,7 @@
 Полный заезд на роботе запускается одной командой из `~/team_ws/src/team`:
 
 ```bash
-MODE=race tools/robot/lane_run.sh 600
+tools/robot/race.sh
 ```
 
 Узлы и топики:
