@@ -169,7 +169,7 @@ def lane_command(pose):
 
 
 def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=True,
-             scene=SIM):
+             scene=SIM, lag=0.0):
     """Замкнутый контур станции на кинематической модели; журнал (t, поза, фаза, команда)."""
     # одометрия — своё счисление: как в Gazebo занижает повороты на 6 %, начало и курс сдвинуты
     # (мировым координатам не верим); гироскоп точен, но тоже со своим нулём
@@ -182,10 +182,12 @@ def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=T
     speed = 0.0
     active = False
     log = []
+    limited = real = (0.0, 0.0)
     for i in range(int(seconds / dt)):
         t = i * dt
         lane_v, lane_w = lane_command(pose)
-        need_image = not active or station.phase == parking.FIND
+        need_image = not active or station.phase == parking.FIND \
+            or (cfg.step_white > 0 and station.phase == parking.APPROACH)
         obs = mission.Observation(
             now=t, x=odom[0], y=odom[1], yaw=odom[2], speed=speed, path=path,
             gyro_yaw=pose[2] - 1.0 if gyro else None,
@@ -200,6 +202,12 @@ def simulate(occupied, start=(-1.95, LANE_Y, 0.0), seconds=90.0, cfg=CFG, gyro=T
             return station, log
         v, w = command
         log.append((t, tuple(pose), station.phase if active else 'CRUISE', (v, w)))
+        if lag > 0:
+            # пределы и разгон runtime на роботе, потом отставание привода
+            limited = tuple(a + max(-r * dt, min(r * dt, max(-m, min(m, b)) - a)) for a, b, m, r
+                            in zip(limited, command, (0.25, 0.7), (0.25, 0.75)))
+            real = tuple(a + (b - a) * dt / lag for a, b in zip(real, limited))
+            v, w = real
         speed = v
         pose[0] += v * math.cos(pose[2]) * dt
         pose[1] += v * math.sin(pose[2]) * dt
@@ -614,3 +622,33 @@ def test_box_logic_first_with_fallback_enabled(occupied):
 def test_bad_empty_config_rejected(change):
     with pytest.raises(ValueError):
         parking.ParkingConfig(**change).validate()
+
+
+# цвета камеры робота 23.12: асфальт отражает синюю стену и почти того же цвета, что клетки
+GLOSSY = Scene(asphalt=(91, 74, 55), island=(205, 206, 204), yellow=(130, 180, 215),
+               blue=(178, 122, 72), glare=((0.5, 0.0, 0.5, 0.06, 50.0),))
+STEP = replace(TRACK, step_white=1.25, empty_decide=0.95, drive_speed=0.15, min_speed=0.07,
+               position_tolerance=0.03, turn_rate=0.7, min_turn=0.4, k_heading=1.5,
+               yaw_tolerance=0.12)
+
+
+@pytest.mark.parametrize('x, yaw', [(-1.5, 0.0), (-1.3, 0.1), (-1.1, -0.1)])
+def test_row_end_by_white_field_behind_cells(x, yaw):
+    edge, end = parking.row_step(render((x, LANE_Y, yaw), GLOSSY), STEP)
+    assert end == pytest.approx(CELLS[1] - x, abs=0.05)
+    assert edge.angle == pytest.approx(-yaw, abs=0.04)
+    assert edge.distance == pytest.approx(CELLS[2] - LANE_Y, abs=0.04)
+
+
+@pytest.mark.parametrize('pose', [(0.2, LANE_Y, 0.0), (-3.0, LANE_Y, 0.0)])
+def test_white_field_without_cells_is_not_a_row(pose):
+    assert parking.row_step(render(pose, GLOSSY), STEP) is None
+
+
+@pytest.mark.parametrize('occupied, free', [(None, 'right'), ('left', 'right'), ('right', 'left')])
+@pytest.mark.parametrize('lag', [0.3, 0.6])
+def test_parks_on_glossy_floor_with_slow_drive(occupied, free, lag):
+    station, log = simulate(occupied, cfg=STEP, scene=GLOSSY, lag=lag)
+    assert inside_cell([pose for _, pose, phase, _ in log if phase == parking.HOLD][-1], free)
+    t, pose, phase, _ = log[-1]
+    assert phase == 'DONE' and abs(pose[1] - LANE_Y) < 0.10 and abs(pose[2]) < 0.35

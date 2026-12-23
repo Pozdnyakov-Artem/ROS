@@ -110,6 +110,26 @@ class GateConfig:
     clear_wait: float = 4.0
     clear_share: float = 0.3
     rearm_path: float = 3.0
+    # табличка на конце стрелы (0.05 м шириной, выше плоскости лидара). True — положение
+    # стрелы только по лидару: на трассе 23.12 сама стрела коричневая, а красное над
+    # горизонтом (люди, мебель, верх таблички) камера принимала за поднятую
+    flag_lidar: bool = False
+    # табличка — отдельная группа точек не меньше flag_points и не шире flag_width м, до
+    # flag_half_width м от курса, на flag_range м вперёд от оси колёс
+    flag_range: tuple = (0.15, 1.45)
+    flag_half_width: float = 0.17
+    flag_width: float = 0.10
+    flag_points: int = 3
+    # от ближней кромки стоп-линии до таблички; передний край робота от оси колёс
+    line_to_flag: float = 0.36
+    front_x: float = 0.066
+    # стоит на месте: scans сканов показали её на одном пути (разброс до flag_tolerance м)
+    flag_scans: int = 3
+    flag_tolerance: float = 0.08
+    # станцию табличка начинает и без линии, если робот за эти сканы проехал flag_travel м
+    flag_travel: float = 0.12
+    # сканов подряд, где у линии перед роботом до места таблички и за ним пусто: поднята
+    flag_open_scans: int = 8
 
     def validate(self):
         positive = (self.camera_height, self.camera_hfov, self.line_half_width,
@@ -145,6 +165,11 @@ class GateConfig:
             raise ValueError('число кадров должно быть не меньше 1, путь и строки — не меньше 0')
         if not 0 <= self.open_pixels < self.closed_pixels:
             raise ValueError('нужно 0 <= open_pixels < closed_pixels')
+        if len(self.flag_range) != 2 or not 0 <= self.flag_range[0] < self.flag_range[1] \
+                or min(self.flag_half_width, self.flag_width, self.line_to_flag,
+                       self.flag_tolerance) <= 0 or self.flag_travel < 0 \
+                or min(self.flag_points, self.flag_scans, self.flag_open_scans) < 1:
+            raise ValueError('flag_range — пара 0 <= ближняя < дальняя, размеры таблички > 0')
 
 
 def focal(width, cfg):
@@ -379,6 +404,27 @@ def boom_line_distance(bottom, height, width, cfg):
     return None if ahead is None else ahead - cfg.line_to_boom
 
 
+def find_flag(points, cfg):
+    """Табличка на конце опущенной стрелы: (вперёд, влево) от оси колёс или None."""
+    if points is None or len(points) == 0:
+        return None
+    pts = np.asarray(points, dtype=float)
+    # с запасом вбок: край стены или человека, попавший в полосу, — не узкий предмет
+    pts = pts[(pts[:, 0] >= cfg.flag_range[0]) & (pts[:, 0] <= cfg.flag_range[1] + 0.1)
+              & (np.abs(pts[:, 1]) <= cfg.flag_half_width + 2 * cfg.flag_width)]
+    if len(pts) == 0:
+        return None
+    pts = pts[np.argsort(np.arctan2(pts[:, 1], pts[:, 0]))]
+    gaps = np.hypot(*np.diff(pts, axis=0).T) > 0.07
+    found = []
+    for group in np.split(pts, np.flatnonzero(gaps) + 1):
+        x, y = group.mean(axis=0)
+        if len(group) >= cfg.flag_points and np.hypot(*np.ptp(group, axis=0)) <= cfg.flag_width \
+                and abs(y) <= cfg.flag_half_width and x <= cfg.flag_range[1]:
+            found.append((float(x), float(y)))
+    return min(found) if found else None
+
+
 class GateStation(Station):
     """Подъезд к стоп-линии, ожидание подъёма стрелы, проезд под ней."""
 
@@ -414,6 +460,13 @@ class GateStation(Station):
         self.wait_since = None
         self.seek_from = None
         self.note = ''
+        # табличка стрелы по лидару: последний скан; где её видели — (путь робота, её место
+        # на пути, влево, курс); место опущенной таблички на пути и вбок
+        self.scan_stamp = None
+        self.flag_marks = []
+        self.flag_path = None
+        self.flag_side = 0.0
+        self.flag_ready = False
 
     def measure(self, image):
         """(дальности до линий, ближние первыми; положение стрелы; дальность до линии по ней)."""
@@ -466,12 +519,65 @@ class GateStation(Station):
             return None
         return float(np.median([p for _, p in self.boom_marks]))
 
+    def look_scan(self, obs):
+        """Положение стрелы по табличке в новом скане."""
+        cfg = self.cfg
+        if obs.scan_xy is None or obs.scan_stamp == self.scan_stamp:
+            return
+        self.scan_stamp = obs.scan_stamp
+        lag = 0.0 if obs.scan_stamp is None else max(0.0, obs.now - obs.scan_stamp)
+        here = obs.path - lag * max(0.0, obs.speed)
+        flag = find_flag(obs.scan_xy, cfg)
+        self.boom = None
+        if flag is not None:
+            place = here + flag[0] - cfg.front_x
+            self.flag_marks = [m for m in self.flag_marks if here - m[0] <= 1.0][-29:] \
+                + [(here, place, flag[1], obs.yaw)]
+            same = [m for m in self.flag_marks if abs(m[1] - place) <= cfg.flag_tolerance]
+            moved = self.phase in (WAIT, PASS) and self.flag_path is not None \
+                and abs(place - self.flag_path) > 2 * cfg.flag_tolerance
+            if len(same) >= cfg.flag_scans and not moved:
+                self.boom, self.closed_seen = CLOSED, True
+                self.flag_path = float(np.median([m[1] for m in same]))
+                self.flag_side = flag[1]
+                turn = [math.atan2(math.sin(m[3] - obs.yaw), math.cos(m[3] - obs.yaw))
+                        for m in same]
+                self.flag_ready = same[-1][0] - same[0][0] >= cfg.flag_travel \
+                    and max(turn) - min(turn) <= 2 * cfg.confirm_max_turn \
+                    and self.flag_path - here <= cfg.line_to_flag + cfg.start_distance
+                self.boom_marks = [m for m in self.boom_marks if here - m[0] <= 1.0][-6:] \
+                    + [(here, self.flag_path - cfg.line_to_flag)]
+        self.flag_ready = self.flag_ready and self.boom == CLOSED
+        # поднята: стоим у линии, и до места таблички и чуть за ним в полосе ничего нет
+        # (предмет ближе её места может её закрывать)
+        self.opened = 0 if self.phase != WAIT or self.flag_path is None \
+            or self.blocked(obs.scan_xy, self.flag_path - here + cfg.front_x) \
+            else self.opened + 1
+
+    def blocked(self, points, ahead):
+        """Есть ли в полосе точки до места таблички (ahead от оси колёс) включительно."""
+        cfg = self.cfg
+        pts = np.asarray(points, dtype=float).reshape(-1, 2)
+        half = max(cfg.flag_half_width, abs(self.flag_side) + 0.06)
+        return int(((pts[:, 0] >= cfg.front_x) & (np.abs(pts[:, 1]) <= half)
+                    & (pts[:, 0] <= ahead + 2 * cfg.flag_tolerance)).sum()) >= 2
+
     def look(self, obs):
-        """Обработать новый кадр, если он пришёл."""
+        """Обработать новые скан и кадр, если они пришли."""
+        if self.cfg.flag_lidar:
+            self.look_scan(obs)
+        self.look_image(obs)
+
+    def look_image(self, obs):
         if obs.image is None or obs.image_stamp == self.stamp:
             return
         self.stamp = obs.image_stamp
-        lines, self.boom, by_boom = self.measure(obs.image)
+        lines, boom, by_boom = self.measure(obs.image)
+        lidar = self.cfg.flag_lidar
+        if lidar:
+            by_boom, self.clear = None, False
+        else:
+            self.boom = boom
         # кадр снят чуть раньше шага: путь в момент кадра
         lag = 0.0 if obs.image_stamp is None else max(0.0, obs.now - obs.image_stamp)
         here = obs.path - lag * max(0.0, obs.speed)
@@ -488,11 +594,13 @@ class GateStation(Station):
             self.confirmed = None  # стрела говорит, что линия не там
         near = self.confirmed is not None \
             and 0.0 < self.confirmed - obs.path <= self.cfg.start_distance
-        self.seen = self.seen + 1 if near or self.boom == CLOSED else 0
+        closed = self.flag_ready if lidar else self.boom == CLOSED
+        self.seen = self.seen + 1 if near or closed else 0
         # поднятую стрелу считаем только у линии: дальше красное над горизонтом может быть
         # человеком, а опущенная стрела ещё не видна
         at_line = near or self.phase in (WAIT, PASS)
-        self.opened = self.opened + 1 if self.boom == OPEN and at_line else 0
+        if not lidar:
+            self.opened = self.opened + 1 if self.boom == OPEN and at_line else 0
         if self.boom == CLOSED:
             self.closed_seen = True
         if not self.clear:
@@ -510,7 +618,7 @@ class GateStation(Station):
         self.look(obs)
         if self.seen < self.cfg.start_frames:
             return False
-        self.closed_seen = self.boom == CLOSED
+        self.closed_seen = self.boom == CLOSED or self.flag_path is not None
         return True
 
     def lane(self, obs, speed):
@@ -535,7 +643,7 @@ class GateStation(Station):
         if self.phase == SEEK:
             if self.seen >= cfg.start_frames:
                 self.phase = APPROACH
-                self.closed_seen = self.boom == CLOSED
+                self.closed_seen = self.boom == CLOSED or self.flag_path is not None
             elif obs.path - self.seek_from > cfg.rearm_path:
                 return None
         if self.phase == APPROACH:
@@ -547,7 +655,7 @@ class GateStation(Station):
                 self.wait_since = obs.now
         elif self.phase == WAIT:
             expected = self.boom_line()
-            if self.opened >= cfg.open_frames \
+            if self.opened >= (cfg.flag_open_scans if cfg.flag_lidar else cfg.open_frames) \
                     or self.closed_seen and self.clear_time >= cfg.clear_wait:
                 self.phase = PASS
             elif expected is not None \

@@ -1,3 +1,4 @@
+from dataclasses import replace
 import math
 
 import cv2
@@ -616,6 +617,95 @@ def test_missing_frames_do_not_count_as_raised_boom():
     run = waiting(boom_frame(True))
     for _ in range(int(3 * CFG.clear_wait / 0.1)):
         assert run.step(None) == (0.0, 0.0)
+
+
+LIDAR = replace(CFG, flag_lidar=True)
+
+
+def scan(*objects):
+    """Точки лидара: предметы (вперёд, влево, ширина) и стена далеко впереди."""
+    rows = [(3.0, y) for y in np.arange(-1.0, 1.0, 0.03)]
+    for x, y, width in objects:
+        rows += [(x, y + d) for d in np.linspace(-width / 2, width / 2, max(3, int(width / 0.01)))]
+    return np.array(rows)
+
+
+def test_find_flag_takes_narrow_object_in_the_lane():
+    x, y = gate.find_flag(scan((0.9, 0.04, 0.05), (0.88, 0.33, 0.04), (0.9, -0.26, 0.05)), LIDAR)
+    assert (x, y) == (pytest.approx(0.9), pytest.approx(0.04))
+    assert gate.find_flag(scan((0.9, 0.0, 0.3)), LIDAR) is None  # широкий предмет
+    assert gate.find_flag(scan((0.9, -0.26, 0.05)), LIDAR) is None  # основание стрелы
+    assert gate.find_flag(scan(), LIDAR) is None
+    assert gate.find_flag(None, LIDAR) is None
+
+
+class LidarRun(Run):
+    """Подъезд к табличке на пути flag; line — где стоп-линия, None — её не видно."""
+
+    def __init__(self, flag=10.96, line=10.6):
+        super().__init__(FakeGate(LIDAR), path=9.6)
+        self.flag, self.at = flag, line
+
+    def tick(self, flag=True, color=gate.OPEN, v=0.0):
+        self.path += 0.1 * v
+        ahead = self.flag - self.path + LIDAR.front_x
+        line = None if self.at is None or not 0.1 < self.at - self.path < 0.9 \
+            else self.at - self.path
+        obs = self.obs((line, color, None), linear=0.2)
+        obs.scan_xy = scan((ahead, 0.02, 0.05)) if flag and 0.1 < ahead else scan()
+        obs.scan_stamp = self.t
+        return obs
+
+    def approach(self, flag=True):
+        for _ in range(100):
+            if self.station.should_start(self.tick(flag, v=0.2)):
+                break
+        else:
+            raise AssertionError('станция не началась')
+        for _ in range(200):
+            if self.station.step(self.tick(flag, v=0.08)) == (0.0, 0.0):
+                return
+        raise AssertionError('не остановились')
+
+
+@pytest.mark.parametrize('line', [10.6, None])
+def test_lidar_flag_holds_robot_whatever_color_says(line):
+    # линию может залить блик: тогда место остановки — по табличке
+    run = LidarRun(line=line)
+    run.approach()
+    assert run.path == pytest.approx(10.6 - CFG.stop_gap, abs=0.03)
+    # до таблички от лидара больше порога защитного останова 0.35 м
+    assert run.flag - run.path + LIDAR.front_x + 0.13 > 0.6
+    for _ in range(100):
+        assert run.station.step(run.tick()) == (0.0, 0.0)
+    for _ in range(LIDAR.flag_open_scans - 1):
+        assert run.station.step(run.tick(flag=False)) == (0.0, 0.0)
+    assert run.station.step(run.tick()) == (0.0, 0.0)  # мелькнула: отсчёт сначала
+    for _ in range(LIDAR.flag_open_scans):
+        linear, _ = run.station.step(run.tick(flag=False, color=gate.CLOSED))
+    assert linear > 0 and run.station.phase == gate.PASS
+    # опустили снова — встаём
+    run.station.step(run.tick())
+    assert run.station.phase == gate.WAIT
+
+
+def test_lidar_person_before_flag_is_not_an_open_boom():
+    run = LidarRun()
+    run.approach()
+    for _ in range(50):
+        obs = run.tick(flag=False)
+        obs.scan_xy = scan((0.4, 0.1, 0.12))
+        assert run.station.step(obs) == (0.0, 0.0)
+
+
+def test_lidar_line_without_flag_waits_and_goes_on():
+    run = LidarRun()
+    run.approach(flag=False)
+    for _ in range(int(CFG.blind_wait / 0.1) - 2):
+        assert run.station.step(run.tick(flag=False)) == (0.0, 0.0)
+    for _ in range(4):
+        run.station.step(run.tick(flag=False))
+    assert run.station.phase == gate.SEEK
 
 
 def test_bad_gate_config_rejected():

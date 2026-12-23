@@ -122,6 +122,22 @@ class ParkingConfig:
     end_run: float = 0.12
     # полоса у самого края клеток: предмет в глубине клетки её от камеры не закрывает
     end_depth: tuple = (0.04, 0.22)
+    # конец ряда по границе «синяя клетка — белое поле за ней»: на настоящем глянцевом полу
+    # отражение синей стены того же цвета, что клетки, и ближний край ряда по цвету не найти, а
+    # эта граница резкая. Белое — V не меньше step_white * V асфальта и S не больше
+    # step_white_s; синее — цветность не меньше step_chroma и V не меньше step_value * V
+    # асфальта. 0 — искать ряд по ближнему краю
+    step_white: float = 0.0
+    step_white_s: int = 70
+    step_chroma: int = 55
+    step_value: float = 1.05
+    # граница ищется на лучах вдоль полосы, отстоящих влево на step_left, м
+    step_left: tuple = (0.50, 0.80)
+    # жёлтая лента вдоль ряда: тон от и до, наименьшая S; от её видимого края до клеток
+    step_yellow: tuple = (8, 35, 28)
+    tape_gap: float = 0.11
+    # станция включается, когда до конца ряда вперёд не больше step_start м
+    step_start: float = 1.25
     # точки лидара в клетке: отступ от её границ вдоль ряда и глубина от края клеток
     cell_inset: float = 0.08
     cell_depth: tuple = (0.10, 0.62)
@@ -150,6 +166,9 @@ class ParkingConfig:
                 or not 0 <= self.cell_inset < self.cell_pitch / 2:
             raise ValueError('empty_decide и blue_value_ratio >= 0, empty_side +-1, '
                              'end_gap и end_run > 0, cell_inset меньше половины клетки')
+        if self.step_white < 0 or len(self.step_left) != 2 \
+                or not 0 < self.step_left[0] < self.step_left[1] or self.step_start <= 0:
+            raise ValueError('step_white >= 0, step_left — пара (меньшее, большее)')
         if not 0 <= self.blue_no < self.blue_yes <= 1 or not 0 <= self.gap_light <= 1 \
                 or not 0 <= self.gap_tape <= 1 or not 0 <= self.gap_blue <= 1:
             raise ValueError('нужно 0 <= blue_no < blue_yes <= 1, доли gap_* в [0, 1]')
@@ -418,6 +437,79 @@ def row_end(mask, edge, cfg, step=0.02):
     return None
 
 
+def runs(mask):
+    """Сколько подряд True оканчивается в каждой точке строки (по первой оси)."""
+    count = np.zeros(mask.shape, int)
+    count[0] = mask[0]
+    for i in range(1, len(mask)):
+        count[i] = (count[i - 1] + 1) * mask[i]
+    return count
+
+
+def row_step(image, cfg, step=0.02):
+    """Конец ряда по границе синей клетки и белого поля: (Edge, метров до конца) или None."""
+    if cfg.blue_blur > 1:
+        image = cv2.medianBlur(image, cfg.blue_blur)
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    colour = chroma(image)
+    floor = lane_floor(hsv, colour, cfg)[0]
+    white = (hsv[..., 2] >= cfg.step_white * floor) & (hsv[..., 1] <= cfg.step_white_s)
+    blue = (hsv[..., 0] >= cfg.blue_lower[0]) & (hsv[..., 0] <= cfg.blue_upper[0]) \
+        & (colour >= cfg.step_chroma) & (hsv[..., 2] >= cfg.step_value * floor)
+    along = np.arange(0.3, 1.6, step)
+    left = np.arange(cfg.step_left[0], cfg.step_left[1] + 1e-9, 0.03)
+    grid_a, grid_l = np.meshgrid(along, left, indexing='ij')
+    is_white, inside = sample(white, grid_a, grid_l, cfg)
+    is_blue, _ = sample(blue, grid_a, grid_l, cfg)
+    # за границей не меньше 0.2 м белого, перед ней в 0.24 м не меньше 0.12 м синего
+    ahead = runs((is_white & inside)[::-1])[::-1]
+    before = np.cumsum(is_blue & inside, axis=0)
+    points = []
+    for j, y in enumerate(left):
+        for i in range(6, len(along) - 10):
+            if ahead[i, j] >= 10 and not is_white[i - 1, j] \
+                    and before[i - 1, j] - before[max(0, i - 13), j] >= 6:
+                points.append((y, along[i] - step / 2))
+                break
+    if len(points) < 5:
+        return None
+    y, x = np.array(points).T
+    near = np.abs(x - np.median(x)) < 0.10
+    if near.sum() < 5:
+        return None
+    slope, offset = np.polyfit(y[near], x[near], 1)
+    if np.abs(x[near] - offset - slope * y[near]).max() > 0.05:
+        return None
+    # направление ряда и расстояние до него — по жёлтой ленте и пунктиру вдоль клеток
+    yellow = (hsv[..., 0] >= cfg.step_yellow[0]) & (hsv[..., 0] <= cfg.step_yellow[1]) \
+        & (hsv[..., 1] >= cfg.step_yellow[2]) & (hsv[..., 2] >= cfg.step_value * floor)
+    rows = np.arange(0.40, 1.3, 0.03)
+    lat = np.arange(0.15, 0.75, 0.01)
+    grid_a, grid_l = np.meshgrid(rows, lat, indexing='ij')
+    tape = sample(yellow, grid_a, grid_l, cfg)[0]
+    found = tape.any(axis=1)
+    if found.sum() < 7:
+        return None
+    f, y = rows[found], lat[np.argmax(tape[found], axis=1)]
+    pairs = [(i, j) for i in range(len(f)) for j in range(i + 4, len(f))]
+    if not pairs:
+        return None
+    lines = [((y[j] - y[i]) / (f[j] - f[i]), i) for i, j in pairs]
+    votes = [(np.abs(y - y[i] - k * (f - f[i])) < 0.02).sum() for k, i in lines]
+    k, i = lines[int(np.argmax(votes))]
+    good = np.abs(y - y[i] - k * (f - f[i])) < 0.02
+    if good.sum() < 7:
+        return None
+    k, y0 = np.polyfit(f[good], y[good], 1)
+    angle = math.atan(k)
+    # точка границы у самого ряда
+    lateral = (y0 + k * offset + cfg.tape_gap) / (1 - k * slope)
+    ahead_x = offset + slope * lateral
+    c, s = math.cos(angle), math.sin(angle)
+    return (Edge(distance=c * y0 + cfg.tape_gap, angle=angle, rows=int(good.sum())),
+            c * ahead_x + s * lateral)
+
+
 def cell_points(points, lo, hi, depth):
     """Сколько точек лидара (система ряда) в клетке lo..hi вдоль ряда на глубине depth."""
     if points is None or len(points) == 0:
@@ -460,6 +552,71 @@ class Parking(Station):
         self.votes = []
         # курс гироскопа минус курс одометрии: если гироскоп пропадёт, курс не скачет
         self.shift = 0.0
+        # поиск по границе клетки и поля (step_white): метка последнего кадра и находки —
+        # (путь до конца ряда, расстояние до ряда, курс ряда)
+        self.stamp = None
+        self.views = []
+
+    def see_step(self, obs):
+        """Новая находка конца ряда в кадре: добавить в views; True, если она согласуется."""
+        if obs.image is None or (self.stamp is not None and obs.image_stamp == self.stamp):
+            return False
+        self.stamp = obs.image_stamp
+        found = row_step(obs.image, self.cfg)
+        if found is None:
+            return False
+        edge, end = found
+        if abs(edge.angle) > self.cfg.edge_angle or not 0.3 <= edge.distance <= 0.8 \
+                or not 0.4 <= end <= self.cfg.step_start:
+            return False
+        view = (obs.path + end, edge.distance, self.course(obs) + edge.angle)
+        self.views = [v for v in self.views if abs(v[0] - view[0]) < 0.15][-9:] + [view]
+        return True
+
+    def row(self, obs):
+        """По находкам: метров до конца ряда, расстояние до ряда, угол ряда к роботу."""
+        end = float(np.median([v[0] for v in self.views[-5:]])) - obs.path
+        yaw = math.atan2(np.mean([math.sin(v[2]) for v in self.views]),
+                         np.mean([math.cos(v[2]) for v in self.views]))
+        return end, float(np.median([v[1] for v in self.views])), wrap(yaw - self.course(obs))
+
+    def find_step(self, obs):
+        """Ход станции до выбора клетки, когда ряд ищется по его дальнему концу."""
+        cfg = self.cfg
+        self.see_step(obs)
+        end, distance, angle = self.row(obs)
+        if end < 0.2 or obs.path - self.start_path > cfg.give_up_path:
+            self.log('свободная клетка не найдена, еду дальше по полосе')
+            return None
+        if end > cfg.empty_decide or obs.scan_xy is None:
+            return self.lane(obs)
+        pts = rotate(obs.scan_xy, -angle)
+        depth = (distance + cfg.cell_depth[0], distance + cfg.cell_depth[1])
+        pitch, inset = cfg.cell_pitch, cfg.cell_inset
+        near = cell_points(pts, end - 2 * pitch + inset, end - pitch - inset, depth)
+        far = cell_points(pts, end - pitch + inset, end - inset, depth)
+        busy_near, busy_far = near >= cfg.marker_points, far >= cfg.marker_points
+        side = cfg.empty_side if busy_near == busy_far else (1 if busy_near else -1)
+        self.votes = [v for v in self.votes if v == side] + [side]
+        if len(self.votes) < cfg.decide_frames:
+            return self.lane(obs)
+        self.side = side
+        self.virtual = True
+        self.row_yaw = wrap(self.course(obs) + angle)
+        self.x = self.y = 0.0
+        self.yaw = -angle
+        self.odom = (obs.x, obs.y)
+        self.marker = np.array([self.step_marker(end), distance + cfg.marker_depth])
+        self.log(f'конец ряда в {end:.2f} м, до клеток {distance:.2f} м, угол '
+                 f'{math.degrees(angle):.0f}, точек лидара в клетках {near} и {far}; еду в '
+                 + ('дальнюю' if side > 0 else 'ближнюю'))
+        self.phase = APPROACH
+        return self.on_approach(obs)
+
+    def step_marker(self, end):
+        """Условный короб в соседней клетке, если конец ряда в точке end вдоль ряда."""
+        axis = end - self.cfg.cell_pitch * (0.5 if self.side > 0 else 1.5)
+        return axis - self.side * self.cfg.cell_pitch
 
     def look(self, obs):
         if obs.image is None:
@@ -475,6 +632,16 @@ class Parking(Station):
         return obs.gyro_yaw
 
     def should_start(self, obs):
+        if self.cfg.step_white > 0:
+            if not self.see_step(obs) or len(self.views) < self.cfg.start_frames:
+                return False
+            self.phase = FIND
+            self.start_path = obs.path
+            self.votes = []
+            end, distance, angle = self.row(obs)
+            self.log(f'ряд клеток слева: до конца {end:.2f} м, до клеток {distance:.2f} м, '
+                     f'угол {math.degrees(angle):.0f}')
+            return True
         edge = self.look(obs)
         lo, hi = self.cfg.edge_distance
         ok = edge is not None and lo <= edge.distance <= hi \
@@ -523,6 +690,8 @@ class Parking(Station):
         return obs.lane_linear, obs.lane_angular
 
     def on_find(self, obs):
+        if self.cfg.step_white > 0:
+            return self.find_step(obs)
         if obs.path - self.start_path > self.cfg.give_up_path:
             self.log('короб или свободная клетка не найдены, еду дальше по полосе')
             return None
@@ -642,6 +811,10 @@ class Parking(Station):
     def on_approach(self, obs):
         x, y, yaw = self.pose(obs)
         self.refine(obs, x, y, yaw)
+        if self.cfg.step_white > 0 and self.see_step(obs):
+            # чем ближе конец ряда, тем точнее он виден
+            along = x + (self.views[-1][0] - obs.path) * math.cos(yaw)
+            self.marker[0] += 0.3 * (self.step_marker(along) - self.marker[0])
         axis, _, lane = self.targets()
         err = axis - x
         if abs(err) < self.cfg.position_tolerance:
