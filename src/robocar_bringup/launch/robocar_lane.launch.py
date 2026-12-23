@@ -17,8 +17,8 @@ from launch_ros.actions import Node
 SIM_LIMITS = {'max_linear': 0.40, 'max_angular': 1.25, 'accel_linear': 0.5, 'accel_angular': 2.5}
 # скорости симулятора, но разгон как в r6: проверка станций на инерционном приводе
 SIM_SPEED_R6_ACCEL = {'max_linear': 0.40, 'max_angular': 1.25}
-# пределы, поднятые на роботе 22.12 (robocar_runtime/core.py), разгон прежний
-ROBOT_LIMITS = {'max_linear': 0.25, 'max_angular': 0.7}
+# пределы, поднятые на роботе (tools/robot/runtime_limits.patch), разгон прежний
+ROBOT_LIMITS = {'max_linear': 0.35, 'max_angular': 0.7}
 # с пределами r6 стройка должна знать, что привод поворачивает не быстрее 0.3 рад/с: тогда
 # она сама едет медленнее там, где змейка требует большего (иначе runtime обрежет команду,
 # и робот не успеет отвернуть от блока)

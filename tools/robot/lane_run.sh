@@ -28,6 +28,7 @@ stop() {
     sleep 1
     [ "$SEC" = look ] || ./arm.sh off | tail -1
     [ -n "$BAG" ] && kill -INT -- -$BAG 2>/dev/null
+    [ -n "$TIMER" ] && kill $TIMER 2>/dev/null
     wait 2>/dev/null
 }
 trap stop EXIT
@@ -61,5 +62,6 @@ if [ "$SEC" = look ]; then
 fi
 # не просто sleep: пока он идёт, bash не выполняет trap, и Ctrl+C не останавливал заезд
 sleep $((SEC + 5)) &
-wait $!
+TIMER=$!
+wait $TIMER
 echo "записано: $OUT"
